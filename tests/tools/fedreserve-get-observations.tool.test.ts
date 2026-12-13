@@ -175,6 +175,52 @@ describe('fedreserveGetObservationsTool', () => {
     expect(JSON.stringify(result.content)).toContain('3.5');
   });
 
+  it.each(['observation_start', 'observation_end'])(
+    'rejects whitespace-only %s before fetching',
+    async (field) => {
+      const result = await runToolContract(fedreserveGetObservationsTool, {
+        series_ids: 'UNRATE',
+        [field]: '   ',
+      });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.InvalidParams },
+      });
+      expect(JSON.stringify(result.content)).toContain(field);
+      expect(mockGetObservations).not.toHaveBeenCalled();
+    },
+  );
+
+  it('omits upstream row realtime fields on default calls and renders a 2-column table', async () => {
+    mockGetObservations.mockResolvedValueOnce({
+      realtime_start: '2026-12-13',
+      realtime_end: '2026-12-13',
+      observation_start: '2025-04-01',
+      observation_end: '2025-04-01',
+      units: 'lin',
+      count: 1,
+      observations: [
+        {
+          realtime_start: '2026-12-13',
+          realtime_end: '2026-12-13',
+          date: '2025-04-01',
+          value: '23884.563',
+        },
+      ],
+    });
+    const result = await runToolContract(fedreserveGetObservationsTool, {
+      series_ids: 'GDPC1',
+      observation_start: '2025-04-01',
+      observation_end: '2025-04-01',
+    });
+    expect(result.isError).toBeFalsy();
+    const output = fedreserveGetObservationsTool.output.parse(result.structuredContent);
+    expect(output.series[0]?.observations).toEqual([{ date: '2025-04-01', value: '23884.563' }]);
+    const text = (result.content[0] as { text: string }).text;
+    expect(text).toContain('| Date | Value |');
+    expect(text).not.toContain('Realtime Start');
+  });
+
   it('preserves observation values as strings (no float coercion)', async () => {
     mockGetObservations.mockResolvedValueOnce({
       ...UNRATE_OBS,
@@ -221,12 +267,9 @@ describe('fedreserveGetObservationsTool', () => {
   );
 
   it.each(['asc', 'desc'] as const)(
-    'stages the full omitted-limit fetch and previews the newest rows in %s order',
+    'stages a complete omitted-limit fetch with no continuation message in %s order',
     async (sort_order) => {
-      const observations = Array.from({ length: 501 }, (_, index) => ({
-        date: new Date(Date.UTC(2020, 0, index + 1)).toISOString().slice(0, 10),
-        value: String(index),
-      }));
+      const observations = DAILY_ROWS.slice(0, 501);
       const newest = observations.slice(-20);
       const registerDataframe = vi.fn().mockResolvedValue({
         tableName: 'df_ABC12_DEF34',
@@ -239,7 +282,7 @@ describe('fedreserveGetObservationsTool', () => {
         observation_start: '1600-01-01',
         observation_end: '9999-12-31',
         observations: sort_order === 'desc' ? observations.toReversed() : observations,
-        count: 550,
+        count: 501,
       });
       const result = await runToolContract(fedreserveGetObservationsTool, {
         series_ids: 'UNRATE',
@@ -254,7 +297,9 @@ describe('fedreserveGetObservationsTool', () => {
       expect(output.series[0]?.observations).toEqual(
         sort_order === 'desc' ? newest.toReversed() : newest,
       );
-      expect(output.dataset).toMatchObject({ row_count: 501, preview_rows: 20 });
+      expect(output.dataset).toMatchObject({ row_count: 501, preview_rows: 20, truncated: false });
+      expect(output.message).toBeUndefined();
+      expect(result.structuredContent).not.toHaveProperty('totalCount');
       expect(mockGetObservations).toHaveBeenCalledWith(
         { series_id: 'UNRATE', sort_order },
         expect.anything(),
@@ -267,6 +312,177 @@ describe('fedreserveGetObservationsTool', () => {
       expect(mockGetObservations).toHaveBeenCalledTimes(1);
     },
   );
+
+  it.each(['asc', 'desc'] as const)(
+    'emits continuation without a limit clause and totalCount when an omitted-limit staged fetch is capped upstream (%s)',
+    async (sort_order) => {
+      const observations = DAILY_ROWS.slice(0, 501);
+      const registerDataframe = vi.fn().mockResolvedValue({
+        tableName: 'df_ABC12_DEF34',
+        rowCount: 501,
+        expiresAt: '2026-05-22T00:00:00.000Z',
+      });
+      mockGetCanvasBridge.mockReturnValue({ registerDataframe });
+      mockGetObservations.mockResolvedValueOnce({
+        ...UNRATE_OBS,
+        observations: sort_order === 'desc' ? observations.toReversed() : observations,
+        count: 550,
+      });
+      const result = await runToolContract(fedreserveGetObservationsTool, {
+        series_ids: 'UNRATE',
+        sort_order,
+      });
+      const output = fedreserveGetObservationsTool.output.parse(result.structuredContent);
+      expect(output.dataset).toMatchObject({ row_count: 501, preview_rows: 20, truncated: false });
+      expect(result.structuredContent).toHaveProperty('totalCount', 550);
+      expect(output.message).toBe(
+        `Keep the same filters, sort_order ${sort_order}. Request each series with its next offset (UNRATE: 501).`,
+      );
+      expect(output.message).not.toContain('limit');
+      expect(JSON.stringify(result.content)).toContain(output.message);
+    },
+  );
+
+  it('emits per-series continuation offsets on staged multi-series limit pages (Repro 1)', async () => {
+    const unrateRows = DAILY_ROWS.slice(0, 50);
+    const u6Rows = DAILY_ROWS.slice(50, 100);
+    const registerDataframe = vi.fn().mockResolvedValue({
+      tableName: 'df_VNIQM_2I6I7',
+      rowCount: 100,
+      expiresAt: '2026-12-14T20:04:56.320Z',
+    });
+    mockGetCanvasBridge.mockReturnValue({ registerDataframe });
+    mockGetObservations
+      .mockResolvedValueOnce({ ...UNRATE_OBS, units: 'lin', observations: unrateRows, count: 947 })
+      .mockResolvedValueOnce({ ...UNRATE_OBS, units: 'lin', observations: u6Rows, count: 395 });
+    const result = await runToolContract(fedreserveGetObservationsTool, {
+      series_ids: ['UNRATE', 'U6RATE'],
+      limit: 50,
+    });
+    const output = fedreserveGetObservationsTool.output.parse(result.structuredContent);
+    expect(output.dataset).toMatchObject({
+      name: 'df_VNIQM_2I6I7',
+      row_count: 100,
+      preview_rows: 20,
+      truncated: false,
+    });
+    expect(result.structuredContent).toHaveProperty('totalCount', 1342);
+    expect(result.structuredContent).toHaveProperty(
+      'notice',
+      expect.stringContaining('Staged 100 rows in df_VNIQM_2I6I7'),
+    );
+    expect(output.message).toBe(
+      'Keep the same filters, sort_order asc and limit 50. Request each series with its next offset (UNRATE: 50, U6RATE: 50).',
+    );
+    expect(JSON.stringify(result.content)).toContain(output.message);
+  });
+
+  it('emits continuation on staged single-series desc limit pages (Repro 2)', async () => {
+    const rows = Array.from({ length: 600 }, (_, index) => ({
+      date: new Date(Date.UTC(2024, 0, index + 1)).toISOString().slice(0, 10),
+      value: String(index),
+    })).toReversed();
+    const registerDataframe = vi.fn().mockResolvedValue({
+      tableName: 'df_UND0I_HI2DU',
+      rowCount: 600,
+      expiresAt: '2026-12-14T20:04:56.538Z',
+    });
+    mockGetCanvasBridge.mockReturnValue({ registerDataframe });
+    mockGetObservations.mockResolvedValueOnce({
+      ...UNRATE_OBS,
+      units: 'lin',
+      observations: rows,
+      count: 16943,
+    });
+    const result = await runToolContract(fedreserveGetObservationsTool, {
+      series_ids: 'DGS10',
+      sort_order: 'desc',
+      limit: 600,
+    });
+    const output = fedreserveGetObservationsTool.output.parse(result.structuredContent);
+    expect(output.dataset).toMatchObject({
+      name: 'df_UND0I_HI2DU',
+      row_count: 600,
+      preview_rows: 20,
+      truncated: false,
+    });
+    expect(result.structuredContent).toHaveProperty('totalCount', 16943);
+    expect(result.structuredContent).toHaveProperty(
+      'notice',
+      expect.stringContaining('Staged 600 rows in df_UND0I_HI2DU'),
+    );
+    expect(output.message).toBe(
+      'Keep the same filters, sort_order desc and limit 600. Request each series with its next offset (DGS10: 600).',
+    );
+    expect(JSON.stringify(result.content)).toContain(output.message);
+  });
+
+  it.each(['asc', 'desc'] as const)(
+    'advances nonzero staged offset by full fetched count rather than preview length (%s)',
+    async (sort_order) => {
+      const ordered = sort_order === 'asc' ? DAILY_ROWS : DAILY_ROWS.toReversed();
+      const registerDataframe = vi.fn().mockResolvedValue({
+        tableName: 'df_PAGE2_00001',
+        rowCount: 100,
+        expiresAt: '2026-12-14T20:04:56.538Z',
+      });
+      mockGetCanvasBridge.mockReturnValue({ registerDataframe });
+      mockGetObservations
+        .mockResolvedValueOnce({
+          ...UNRATE_OBS,
+          units: 'lin',
+          observations: ordered.slice(50, 100),
+          count: 550,
+        })
+        .mockResolvedValueOnce({
+          ...UNRATE_OBS,
+          units: 'lin',
+          observations: ordered.slice(50, 100),
+          count: 100,
+        });
+      const result = await runToolContract(fedreserveGetObservationsTool, {
+        series_ids: ['UNRATE', 'U6RATE'],
+        sort_order,
+        limit: 50,
+        offset: 50,
+      });
+      const output = fedreserveGetObservationsTool.output.parse(result.structuredContent);
+      expect(output.dataset).toMatchObject({ row_count: 100, preview_rows: 20, truncated: false });
+      expect(output.message).toBe(
+        `Keep the same filters, sort_order ${sort_order} and limit 50. Request each series with its next offset (UNRATE: 100).`,
+      );
+      expect(output.message).not.toContain('U6RATE:');
+      expect(JSON.stringify(result.content)).toContain(output.message);
+    },
+  );
+
+  it('omits exhausted, empty, and failed series from staged continuation and drops totalCount on partial failure', async () => {
+    const registerDataframe = vi.fn().mockResolvedValue({
+      tableName: 'df_MIXED_00001',
+      rowCount: 70,
+      expiresAt: '2026-12-14T20:04:56.538Z',
+    });
+    mockGetCanvasBridge.mockReturnValue({ registerDataframe });
+    mockGetObservations
+      .mockResolvedValueOnce({ ...UNRATE_OBS, observations: DAILY_ROWS.slice(10, 60), count: 200 })
+      .mockResolvedValueOnce({ ...UNRATE_OBS, observations: DAILY_ROWS.slice(10, 30), count: 30 })
+      .mockResolvedValueOnce({ ...UNRATE_OBS, observations: [], count: 5 })
+      .mockRejectedValueOnce(new FredDomainError('series_not_found', 'The series does not exist.'));
+    const result = await runToolContract(fedreserveGetObservationsTool, {
+      series_ids: ['CONT', 'DONE', 'EMPTY', 'MISSING'],
+      limit: 50,
+      offset: 10,
+    });
+    const output = fedreserveGetObservationsTool.output.parse(result.structuredContent);
+    expect(output.dataset).toMatchObject({ row_count: 70, truncated: false });
+    expect(output.failed).toEqual([{ series_id: 'MISSING', error: 'The series does not exist.' }]);
+    expect(result.structuredContent).not.toHaveProperty('totalCount');
+    expect(output.message).toBe(
+      'Keep the same filters, sort_order asc and limit 50. Request each series with its next offset (CONT: 60).',
+    );
+    expect(output.message).not.toMatch(/DONE:|EMPTY:|MISSING:/);
+    expect(JSON.stringify(result.content)).toContain(output.message);
+  });
 
   it.each(['asc', 'desc'] as const)(
     'returns a complete explicit inline page and continues in %s order',
@@ -920,6 +1136,403 @@ describe('fedreserveGetObservationsTool', () => {
     expect(result.isError).toBeFalsy();
     expect(result.structuredContent).toMatchObject({
       series: [{ series_id: 'UNRATE', observation_count: 3 }],
+    });
+  });
+
+  it('documents inline fallback and continuation offsets in output.message description', () => {
+    const desc = fedreserveGetObservationsTool.output.shape.message.description ?? '';
+    expect(desc).toContain('canvas is unavailable');
+    expect(desc).toContain('registration fails');
+    expect(desc).toContain('continuation');
+    expect(desc).toContain('staged');
+  });
+
+  describe('realtime_start and realtime_end (ALFRED vintages)', () => {
+    const GDPC1_VINTAGES = [
+      {
+        realtime_start: '2025-07-30',
+        realtime_end: '2025-08-27',
+        date: '2025-04-01',
+        value: '23685.287',
+      },
+      {
+        realtime_start: '2025-08-28',
+        realtime_end: '2025-09-24',
+        date: '2025-04-01',
+        value: '23703.782',
+      },
+      {
+        realtime_start: '2025-09-25',
+        realtime_end: '2026-09-29',
+        date: '2025-04-01',
+        value: '23770.976',
+      },
+      {
+        realtime_start: '2026-09-30',
+        realtime_end: '9999-12-31',
+        date: '2025-04-01',
+        value: '23884.563',
+      },
+    ];
+
+    it('returns a point-in-time snapshot with 4-column table and supports units/frequency', async () => {
+      mockGetObservations.mockResolvedValueOnce({
+        realtime_start: '2025-08-01',
+        realtime_end: '2025-08-01',
+        observation_start: '2025-04-01',
+        observation_end: '2025-04-01',
+        units: 'lin',
+        count: 1,
+        observations: [
+          {
+            realtime_start: '2025-08-01',
+            realtime_end: '2025-08-01',
+            date: '2025-04-01',
+            value: '23685.287',
+          },
+        ],
+      });
+      const snapshot = await runToolContract(fedreserveGetObservationsTool, {
+        series_ids: 'GDPC1',
+        observation_start: '2025-04-01',
+        observation_end: '2025-04-01',
+        realtime_start: '2025-08-01',
+        realtime_end: '2025-08-01',
+      });
+      expect(snapshot.isError).toBeFalsy();
+      expect(mockGetObservations).toHaveBeenCalledWith(
+        {
+          series_id: 'GDPC1',
+          observation_start: '2025-04-01',
+          observation_end: '2025-04-01',
+          realtime_start: '2025-08-01',
+          realtime_end: '2025-08-01',
+          limit: 20,
+        },
+        expect.anything(),
+      );
+      expect(mockGetSeriesById).toHaveBeenCalledExactlyOnceWith(
+        'GDPC1',
+        expect.anything(),
+        'optional',
+      );
+      const output = fedreserveGetObservationsTool.output.parse(snapshot.structuredContent);
+      expect(output.series[0]?.observations).toEqual([
+        {
+          date: '2025-04-01',
+          value: '23685.287',
+          realtime_start: '2025-08-01',
+          realtime_end: '2025-08-01',
+        },
+      ]);
+      const text = (snapshot.content[0] as { text: string }).text;
+      expect(text).toContain('| Date | Value | Realtime Start | Realtime End |');
+      expect(text).toContain('| 2025-04-01 | 23685.287 | 2025-08-01 | 2025-08-01 |');
+
+      mockGetObservations.mockResolvedValueOnce({
+        realtime_start: '2025-08-01',
+        realtime_end: '2025-08-01',
+        observation_start: '2025-01-01',
+        observation_end: '2025-06-01',
+        units: 'pch',
+        count: 2,
+        observations: [
+          {
+            realtime_start: '2025-08-01',
+            realtime_end: '2025-08-01',
+            date: '2025-01-01',
+            value: '4.1',
+          },
+          {
+            realtime_start: '2025-08-01',
+            realtime_end: '2025-08-01',
+            date: '2025-04-01',
+            value: '4.2',
+          },
+        ],
+      });
+      const aggregated = await runToolContract(fedreserveGetObservationsTool, {
+        series_ids: 'UNRATE',
+        observation_start: '2025-01-01',
+        observation_end: '2025-06-01',
+        realtime_start: '2025-08-01',
+        realtime_end: '2025-08-01',
+        units: 'pch',
+        frequency: 'q',
+        aggregation_method: 'avg',
+      });
+      expect(aggregated.isError).toBeFalsy();
+      expect(mockGetObservations).toHaveBeenLastCalledWith(
+        {
+          series_id: 'UNRATE',
+          observation_start: '2025-01-01',
+          observation_end: '2025-06-01',
+          realtime_start: '2025-08-01',
+          realtime_end: '2025-08-01',
+          units: 'pch',
+          frequency: 'q',
+          aggregation_method: 'avg',
+          limit: 20,
+        },
+        expect.anything(),
+      );
+    });
+
+    it('returns full revision history and counts vintage rows across paging and continuation', async () => {
+      mockGetObservations.mockResolvedValueOnce({
+        realtime_start: '1776-07-04',
+        realtime_end: '9999-12-31',
+        observation_start: '2025-04-01',
+        observation_end: '2025-04-01',
+        units: 'lin',
+        count: 4,
+        observations: GDPC1_VINTAGES,
+      });
+      const full = await runToolContract(fedreserveGetObservationsTool, {
+        series_ids: 'GDPC1',
+        observation_start: '2025-04-01',
+        observation_end: '2025-04-01',
+        realtime_start: '1776-07-04',
+        realtime_end: '9999-12-31',
+      });
+      expect(full.isError).toBeFalsy();
+      const fullOut = fedreserveGetObservationsTool.output.parse(full.structuredContent);
+      expect(fullOut.total_observations).toBe(4);
+      expect(fullOut.series[0]?.observation_count).toBe(4);
+      expect(fullOut.series[0]?.observations).toHaveLength(4);
+      expect((full.content[0] as { text: string }).text).toContain(
+        '| 2025-04-01 | 23884.563 | 2026-09-30 | 9999-12-31 |',
+      );
+
+      mockGetObservations.mockResolvedValueOnce({
+        realtime_start: '1776-07-04',
+        realtime_end: '9999-12-31',
+        observation_start: '2025-01-01',
+        observation_end: '2025-04-01',
+        units: 'lin',
+        sort_order: 'desc',
+        count: 9,
+        offset: 1,
+        limit: 3,
+        observations: GDPC1_VINTAGES.slice(1),
+      });
+      const paged = await runToolContract(fedreserveGetObservationsTool, {
+        series_ids: 'GDPC1',
+        observation_start: '2025-01-01',
+        observation_end: '2025-04-01',
+        realtime_start: '1776-07-04',
+        realtime_end: '9999-12-31',
+        sort_order: 'desc',
+        limit: 3,
+        offset: 1,
+      });
+      expect(paged.isError).toBeFalsy();
+      expect(paged.structuredContent).toMatchObject({
+        totalCount: 9,
+        total_observations: 3,
+        series: [{ observation_count: 3 }],
+        message:
+          'Keep the same filters, sort_order desc and limit 3. Request each series with its next offset (GDPC1: 4).',
+      });
+      expect(JSON.stringify(paged.content)).toContain('GDPC1: 4');
+    });
+
+    it.each([
+      ['realtime_start only', { realtime_start: '2025-08-01' }],
+      ['realtime_end only', { realtime_end: '2025-08-01' }],
+    ])(
+      'forwards only the supplied bound for %s and emits vintage columns',
+      async (_label, input) => {
+        mockGetObservations.mockResolvedValueOnce({
+          units: 'lin',
+          count: 1,
+          observations: [GDPC1_VINTAGES[0]],
+        });
+        const result = await runToolContract(fedreserveGetObservationsTool, {
+          series_ids: 'GDPC1',
+          ...input,
+        });
+        expect(result.isError).toBeFalsy();
+        expect(mockGetObservations).toHaveBeenCalledWith(
+          { series_id: 'GDPC1', ...input, limit: 20 },
+          expect.anything(),
+        );
+        const output = fedreserveGetObservationsTool.output.parse(result.structuredContent);
+        expect(output.series[0]?.observations[0]).toEqual({
+          date: '2025-04-01',
+          value: '23685.287',
+          realtime_start: '2025-07-30',
+          realtime_end: '2025-08-27',
+        });
+        expect((result.content[0] as { text: string }).text).toContain(
+          '| Date | Value | Realtime Start | Realtime End |',
+        );
+      },
+    );
+
+    it('treats blank realtime dates as unset and keeps 2-column default output', async () => {
+      mockGetObservations.mockResolvedValueOnce({
+        units: 'lin',
+        count: 1,
+        observations: [GDPC1_VINTAGES[0]],
+      });
+      const result = await runToolContract(fedreserveGetObservationsTool, {
+        series_ids: 'GDPC1',
+        realtime_start: '',
+        realtime_end: '',
+      });
+      expect(result.isError).toBeFalsy();
+      expect(mockGetObservations).toHaveBeenCalledWith(
+        { series_id: 'GDPC1', limit: 20 },
+        expect.anything(),
+      );
+      const output = fedreserveGetObservationsTool.output.parse(result.structuredContent);
+      expect(output.series[0]?.observations).toEqual([{ date: '2025-04-01', value: '23685.287' }]);
+      expect((result.content[0] as { text: string }).text).not.toContain('Realtime Start');
+    });
+
+    it.each(['realtime_start', 'realtime_end'])(
+      'rejects calendar-invalid or whitespace-only %s before fetching',
+      async (field) => {
+        for (const value of ['   ', '2024-02-30', '2023-02-29', '1900-02-29', '08/01/2025']) {
+          const result = await runToolContract(fedreserveGetObservationsTool, {
+            series_ids: 'GDPC1',
+            [field]: value,
+          });
+          expect(result.isError).toBe(true);
+          expect(result.structuredContent).toMatchObject({
+            error: { code: JsonRpcErrorCode.InvalidParams },
+          });
+          expect(JSON.stringify(result.content)).toContain(field);
+        }
+        expect(mockGetObservations).not.toHaveBeenCalled();
+        expect(mockGetSeriesById).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      ['reversed range', { realtime_start: '2025-09-01', realtime_end: '2025-08-01' }],
+      ['realtime_start before 1776-07-04', { realtime_start: '1776-07-03' }],
+      ['realtime_start 0001-01-01', { realtime_start: '0001-01-01', realtime_end: '9999-12-31' }],
+      ['realtime_end before 1776-07-04', { realtime_end: '1776-07-03' }],
+    ])(
+      'rejects %s locally with invalid_realtime_range before fetching',
+      async (_label, realtime) => {
+        const result = await runToolContract(fedreserveGetObservationsTool, {
+          series_ids: 'GDPC1',
+          ...realtime,
+        });
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: JsonRpcErrorCode.ValidationError,
+            data: {
+              reason: 'invalid_realtime_range',
+              recovery: { hint: expect.stringContaining('1776-07-04') },
+            },
+          },
+        });
+        expect(JSON.stringify(result.content)).toContain('invalid_realtime_range');
+        expect(JSON.stringify(result.content)).toContain('Recovery:');
+        expect(mockGetObservations).not.toHaveBeenCalled();
+        expect(mockGetSeriesById).not.toHaveBeenCalled();
+      },
+    );
+
+    it('propagates FRED ALFRED 400 diagnostics as ValidationError without series_not_found', async () => {
+      const upstream = new McpError(
+        JsonRpcErrorCode.ValidationError,
+        "The series does not exist in ALFRED but may exist in FRED.  Try setting realtime_start and realtime_end to today's date or removing the realtime_start and realtime_end variables.",
+        { status: 400, statusCode: 400 },
+      );
+      mockGetObservations.mockRejectedValueOnce(upstream);
+      const result = await runToolContract(fedreserveGetObservationsTool, {
+        series_ids: 'GDPC1',
+        realtime_start: '1776-07-04',
+        realtime_end: '1776-07-04',
+      });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.ValidationError, message: upstream.message },
+      });
+      expect(result.structuredContent).not.toHaveProperty('error.data.reason');
+      expect(JSON.stringify(result.content)).toContain('does not exist in ALFRED');
+    });
+
+    it('preserves upstream sparsity when realtime rows omit vintage fields without fabricating dates', async () => {
+      mockGetObservations.mockResolvedValueOnce({
+        units: 'lin',
+        count: 1,
+        observations: [{ date: '2025-04-01', value: '23685.287' }],
+      });
+      const allSparse = await runToolContract(fedreserveGetObservationsTool, {
+        series_ids: 'GDPC1',
+        realtime_start: '2025-08-01',
+      });
+      expect(allSparse.isError).toBeFalsy();
+      const allSparseOut = fedreserveGetObservationsTool.output.parse(allSparse.structuredContent);
+      expect(allSparseOut.series[0]?.observations).toEqual([
+        { date: '2025-04-01', value: '23685.287' },
+      ]);
+      expect((allSparse.content[0] as { text: string }).text).toContain('| Date | Value |');
+      expect((allSparse.content[0] as { text: string }).text).not.toContain('Realtime Start');
+
+      mockGetObservations.mockResolvedValueOnce({
+        units: 'lin',
+        count: 2,
+        observations: [
+          { date: '2025-04-01', value: '23685.287', realtime_start: '2025-07-30' },
+          { date: '2025-04-01', value: '23703.782', realtime_end: '2025-09-24' },
+        ],
+      });
+      const partialSparse = await runToolContract(fedreserveGetObservationsTool, {
+        series_ids: 'GDPC1',
+        realtime_start: '1776-07-04',
+        realtime_end: '9999-12-31',
+      });
+      expect(partialSparse.isError).toBeFalsy();
+      const partialOut = fedreserveGetObservationsTool.output.parse(
+        partialSparse.structuredContent,
+      );
+      expect(partialOut.series[0]?.observations).toEqual([
+        { date: '2025-04-01', value: '23685.287', realtime_start: '2025-07-30' },
+        { date: '2025-04-01', value: '23703.782', realtime_end: '2025-09-24' },
+      ]);
+      const text = (partialSparse.content[0] as { text: string }).text;
+      expect(text).toContain('| 2025-04-01 | 23685.287 | 2025-07-30 | unknown |');
+      expect(text).toContain('| 2025-04-01 | 23703.782 | unknown | 2025-09-24 |');
+    });
+
+    it('surfaces real-time date range guidance on no_observations_in_range', async () => {
+      mockGetObservations.mockResolvedValueOnce({
+        realtime_start: '2025-05-01',
+        realtime_end: '2025-05-01',
+        units: 'lin',
+        count: 0,
+        observations: [],
+      });
+      const result = await runToolContract(fedreserveGetObservationsTool, {
+        series_ids: 'GDPC1',
+        observation_start: '2025-04-01',
+        observation_end: '2025-04-01',
+        realtime_start: '2025-05-01',
+        realtime_end: '2025-05-01',
+      });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.NotFound,
+          data: {
+            reason: 'no_observations_in_range',
+            recovery: {
+              hint: 'Use a smaller offset or expand the observation or real-time date range.',
+            },
+          },
+        },
+      });
+      expect(JSON.stringify(result.content)).toContain(
+        'Use a smaller offset or expand the observation or real-time date range.',
+      );
     });
   });
 });

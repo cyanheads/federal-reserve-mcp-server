@@ -9,6 +9,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdown } from '@cyanheads/mcp-ts-core/utils';
+import { OptionalIsoDateSchema } from '@/mcp-server/tools/optional-iso-date.js';
 import { prepareSeriesBatch } from '@/mcp-server/tools/prepare-series-batch.js';
 import { getCanvasBridge, toDatasetField } from '@/services/canvas-bridge/canvas-bridge.js';
 import { FredDomainError } from '@/services/fred/fred-error.js';
@@ -17,6 +18,7 @@ import { getFredApiService } from '@/services/fred/fred-service.js';
 const SPILLOVER_ROW_THRESHOLD = 500;
 const PREVIEW_ROWS = 20;
 const INLINE_PAGE_SIZE = 20;
+const FRED_MIN_REALTIME_DATE = '1776-07-04';
 const FREQUENCY_RANK = new Map([
   ['d', 0],
   ['w', 1],
@@ -66,17 +68,6 @@ function frequencyRank(frequency: string | undefined): number | undefined {
   return code ? FREQUENCY_RANK.get(code) : undefined;
 }
 
-/** Form clients may send an unset date as an empty string. */
-const OptionalObservationDateSchema = z.preprocess(
-  (value) => (value === '' ? undefined : value),
-  z.iso
-    .date({
-      error: (issue) =>
-        `Must be a valid calendar date in YYYY-MM-DD format; received ${String(issue.input)}.`,
-    })
-    .optional(),
-);
-
 /**
  * Show up to PREVIEW_ROWS across series whose full pages are already staged.
  */
@@ -96,6 +87,18 @@ const ObservationSchema = z.object({
   value: z
     .string()
     .describe('Observation value as a string (preserves trailing zeros; "." for missing).'),
+  realtime_start: z
+    .string()
+    .optional()
+    .describe(
+      'Start date of the ALFRED real-time vintage period (YYYY-MM-DD). Present when realtime_start or realtime_end is supplied and returned by FRED.',
+    ),
+  realtime_end: z
+    .string()
+    .optional()
+    .describe(
+      'End date of the ALFRED real-time vintage period (YYYY-MM-DD, or 9999-12-31 for the latest vintage). Present when realtime_start or realtime_end is supplied and returned by FRED.',
+    ),
 });
 
 function observationPage(observations: z.infer<typeof ObservationSchema>[]) {
@@ -148,7 +151,7 @@ export function buildFedreserveGetObservationsTool(clampLimits: boolean) {
   return tool('fedreserve_get_observations', {
     title: 'Get FRED Series Observations',
     description:
-      'Fetch dated FRED values as strings, preserving trailing zeros. Use sort_order: desc with a small limit for recent observations. Paging applies to each series. Process up to 10 normalized IDs per call; request any deferred_ids separately. Nonempty multi-series results and single-series results over 500 rows can spill to DataCanvas. Use dataset.name with fedreserve_dataframe_describe, then SELECT from that name with fedreserve_dataframe_query.',
+      'Fetch dated FRED values as strings, preserving trailing zeros. Pass realtime_start and realtime_end for point-in-time snapshots or ALFRED revision history. Use sort_order: desc with a small limit for recent observations. Paging applies to each series. Process up to 10 normalized IDs per call; request any deferred_ids separately. Nonempty multi-series results and single-series results over 500 rows can spill to DataCanvas. Use dataset.name with fedreserve_dataframe_describe, then SELECT from that name with fedreserve_dataframe_query.',
     annotations: { readOnlyHint: true, openWorldHint: true },
 
     errors: [
@@ -168,7 +171,7 @@ export function buildFedreserveGetObservationsTool(clampLimits: boolean) {
         reason: 'no_observations_in_range',
         code: JsonRpcErrorCode.NotFound,
         when: 'A single series has no observations at the requested offset and date range.',
-        recovery: 'Use a smaller offset or expand the observation date range.',
+        recovery: 'Use a smaller offset or expand the observation or real-time date range.',
       },
       {
         reason: 'invalid_series_ids',
@@ -183,6 +186,13 @@ export function buildFedreserveGetObservationsTool(clampLimits: boolean) {
         code: JsonRpcErrorCode.ValidationError,
         when: 'observation_start is later than observation_end.',
         recovery: 'Set observation_start on or before observation_end, or omit either date.',
+      },
+      {
+        reason: 'invalid_realtime_range',
+        code: JsonRpcErrorCode.ValidationError,
+        when: 'realtime_start is later than realtime_end, or either realtime date precedes 1776-07-04.',
+        recovery:
+          'Set realtime_start on or before realtime_end using dates on or after 1776-07-04, or omit either date.',
       },
       {
         reason: 'partial_failure',
@@ -207,11 +217,17 @@ export function buildFedreserveGetObservationsTool(clampLimits: boolean) {
             ? 'Up to 100 IDs; trimmed, uppercased and deduplicated. Process the first 10 and return the rest in deferred_ids.'
             : 'Up to 10 IDs; trimmed, uppercased and deduplicated.',
         ),
-      observation_start: OptionalObservationDateSchema.describe(
+      observation_start: OptionalIsoDateSchema.describe(
         'Start date for observations (YYYY-MM-DD). Defaults to the series start.',
       ),
-      observation_end: OptionalObservationDateSchema.describe(
+      observation_end: OptionalIsoDateSchema.describe(
         'End date for observations (YYYY-MM-DD). Defaults to the series end.',
+      ),
+      realtime_start: OptionalIsoDateSchema.describe(
+        "Start of the ALFRED real-time vintage window (YYYY-MM-DD, on or after 1776-07-04). Omit both realtime dates for today's vintage; set realtime_start and realtime_end to the same date for a point-in-time snapshot (supports units and frequency). Setting realtime_start alone defaults realtime_end to 9999-12-31 and returns multi-vintage history (requires units: lin or omitted and no frequency downsampling).",
+      ),
+      realtime_end: OptionalIsoDateSchema.describe(
+        "End of the ALFRED real-time vintage window (YYYY-MM-DD, on or after 1776-07-04; 9999-12-31 for the open-ended latest vintage). Omit both realtime dates for today's vintage; set equal to realtime_start for a point-in-time snapshot. Setting realtime_end alone defaults realtime_start to 1776-07-04 and returns multi-vintage history (requires units: lin or omitted and no frequency downsampling).",
       ),
       units: z
         .enum([...UNIT_LABELS.keys()])
@@ -317,7 +333,7 @@ export function buildFedreserveGetObservationsTool(clampLimits: boolean) {
         .string()
         .optional()
         .describe(
-          'Informational note — present when canvas is unavailable or results were truncated.',
+          'Inline fallback status (when canvas is unavailable or registration fails) and per-series continuation offsets when more observations remain upstream on inline or staged pages.',
         ),
     }),
 
@@ -346,11 +362,28 @@ export function buildFedreserveGetObservationsTool(clampLimits: boolean) {
           'observation_start must be on or before observation_end.',
         );
       }
+      if (
+        (input.realtime_start && input.realtime_start < FRED_MIN_REALTIME_DATE) ||
+        (input.realtime_end && input.realtime_end < FRED_MIN_REALTIME_DATE)
+      ) {
+        throw ctx.fail(
+          'invalid_realtime_range',
+          `realtime_start and realtime_end must be on or after ${FRED_MIN_REALTIME_DATE}.`,
+        );
+      }
+      if (input.realtime_start && input.realtime_end && input.realtime_start > input.realtime_end) {
+        throw ctx.fail(
+          'invalid_realtime_range',
+          'realtime_start must be on or before realtime_end.',
+        );
+      }
       ctx.signal.throwIfAborted();
       ctx.log.info('fedreserve_get_observations', { count: ids.length });
 
       const bridge = getCanvasBridge();
       const limit = input.limit ?? (bridge ? undefined : INLINE_PAGE_SIZE);
+      const includeRealtime =
+        input.realtime_start !== undefined || input.realtime_end !== undefined;
       const requestedRank = frequencyRank(input.frequency);
       const notices: string[] = [];
       if (input.aggregation_method && !input.frequency) {
@@ -361,6 +394,8 @@ export function buildFedreserveGetObservationsTool(clampLimits: boolean) {
       const sharedParams = {
         ...(input.observation_start && { observation_start: input.observation_start }),
         ...(input.observation_end && { observation_end: input.observation_end }),
+        ...(input.realtime_start && { realtime_start: input.realtime_start }),
+        ...(input.realtime_end && { realtime_end: input.realtime_end }),
         ...(input.units && { units: input.units }),
         ...(input.frequency && { frequency: input.frequency }),
         ...(input.frequency &&
@@ -448,9 +483,20 @@ export function buildFedreserveGetObservationsTool(clampLimits: boolean) {
           );
         }
         if (typeof resp.count === 'number') availableCounts.set(series_id, resp.count);
+        const mappedObservations = obs.map((o) => {
+          if (!includeRealtime) return { date: o.date, value: o.value };
+          return {
+            date: o.date,
+            value: o.value,
+            ...(typeof o.realtime_start === 'string' &&
+              o.realtime_start.length > 0 && { realtime_start: o.realtime_start }),
+            ...(typeof o.realtime_end === 'string' &&
+              o.realtime_end.length > 0 && { realtime_end: o.realtime_end }),
+          };
+        });
         seriesResults.push({
           series_id,
-          ...observationPage(obs.map((o) => ({ date: o.date, value: o.value }))),
+          ...observationPage(mappedObservations),
           units,
           ...(unitsLabel && { units_label: unitsLabel }),
           ...(seriesUnits && { series_units: seriesUnits }),
@@ -474,7 +520,15 @@ export function buildFedreserveGetObservationsTool(clampLimits: boolean) {
       const registered = shouldSpill
         ? await bridge?.registerDataframe(ctx, {
             rows: seriesResults.flatMap((s) =>
-              s.observations.map((o) => ({ series_id: s.series_id, date: o.date, value: o.value })),
+              s.observations.map((o) => ({
+                series_id: s.series_id,
+                date: o.date,
+                value: o.value,
+                ...(includeRealtime && {
+                  realtime_start: o.realtime_start ?? null,
+                  realtime_end: o.realtime_end ?? null,
+                }),
+              })),
             ),
             sourceTool: 'fedreserve_get_observations',
             queryParams: { series_ids: ids, ...sharedParams },
@@ -488,8 +542,19 @@ export function buildFedreserveGetObservationsTool(clampLimits: boolean) {
           Object.assign(series, observationPage(series.observations.slice(0, INLINE_PAGE_SIZE)));
         }
       }
+      const offset = input.offset ?? 0;
+      const nextOffsets = seriesResults.flatMap(({ series_id, observation_count }) => {
+        const nextOffset = offset + observation_count;
+        const available = availableCounts.get(series_id);
+        return observation_count > 0 && available !== undefined && nextOffset < available
+          ? [`${series_id}: ${nextOffset}`]
+          : [];
+      });
       if (
-        (limit !== undefined || input.offset !== undefined || registrationFailed) &&
+        (limit !== undefined ||
+          input.offset !== undefined ||
+          registrationFailed ||
+          nextOffsets.length > 0) &&
         availableCounts.size === ids.length
       ) {
         ctx.enrich.total([...availableCounts.values()].reduce((sum, count) => sum + count, 0));
@@ -502,6 +567,11 @@ export function buildFedreserveGetObservationsTool(clampLimits: boolean) {
         ...deferred,
       };
       const sortOrder = input.sort_order ?? 'asc';
+      const pageLimit = registrationFailed ? (limit ?? INLINE_PAGE_SIZE) : limit;
+      const continuation =
+        nextOffsets.length > 0
+          ? `Keep the same filters, sort_order ${sortOrder}${pageLimit === undefined ? '' : ` and limit ${pageLimit}`}. Request each series with its next offset (${nextOffsets.join(', ')}).`
+          : undefined;
       if (registered) {
         truncateInline(seriesResults, sortOrder);
         const previewCount = seriesResults.reduce(
@@ -519,18 +589,11 @@ export function buildFedreserveGetObservationsTool(clampLimits: boolean) {
             preview_rows: previewCount,
             truncated: false,
           },
+          ...(continuation && { message: continuation }),
         };
       }
 
       if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
-      const offset = input.offset ?? 0;
-      const nextOffsets = seriesResults.flatMap(({ series_id, observation_count }) => {
-        const nextOffset = offset + observation_count;
-        const available = availableCounts.get(series_id);
-        return observation_count > 0 && available !== undefined && nextOffset < available
-          ? [`${series_id}: ${nextOffset}`]
-          : [];
-      });
       const guidance: string[] = [];
       if (registrationFailed) {
         guidance.push('Canvas registration failed.');
@@ -544,13 +607,7 @@ export function buildFedreserveGetObservationsTool(clampLimits: boolean) {
             : `Showing ${output.total_observations} observations inline.`,
         );
       }
-      if (nextOffsets.length > 0) {
-        const pageLimit = registrationFailed ? (limit ?? INLINE_PAGE_SIZE) : limit;
-        const keepLimit = pageLimit === undefined ? '' : ` and limit ${pageLimit}`;
-        guidance.push(
-          `Keep the same filters, sort_order ${sortOrder}${keepLimit}. Request each series with its next offset (${nextOffsets.join(', ')}).`,
-        );
-      }
+      if (continuation) guidance.push(continuation);
       return guidance.length > 0 ? { ...output, message: guidance.join(' ') } : output;
     },
 
@@ -587,11 +644,24 @@ export function buildFedreserveGetObservationsTool(clampLimits: boolean) {
           `Transformation: ${escapeMarkdownInline(s.units)}${unitsLabel}${seriesUnits}${seasonalAdjustment}${range} | Count: ${s.observation_count}`,
         );
         if (s.observations.length > 0) {
+          const hasRealtime = s.observations.some(
+            (o) => o.realtime_start !== undefined || o.realtime_end !== undefined,
+          );
           lines.push('');
-          lines.push('| Date | Value |');
-          lines.push('| --- | --- |');
-          for (const o of s.observations) {
-            lines.push(`| ${escapeMarkdownInline(o.date)} | ${escapeMarkdownInline(o.value)} |`);
+          if (hasRealtime) {
+            lines.push('| Date | Value | Realtime Start | Realtime End |');
+            lines.push('| --- | --- | --- | --- |');
+            for (const o of s.observations) {
+              lines.push(
+                `| ${escapeMarkdownInline(o.date)} | ${escapeMarkdownInline(o.value)} | ${escapeMarkdownInline(o.realtime_start ?? 'unknown')} | ${escapeMarkdownInline(o.realtime_end ?? 'unknown')} |`,
+              );
+            }
+          } else {
+            lines.push('| Date | Value |');
+            lines.push('| --- | --- |');
+            for (const o of s.observations) {
+              lines.push(`| ${escapeMarkdownInline(o.date)} | ${escapeMarkdownInline(o.value)} |`);
+            }
           }
         }
         lines.push('');

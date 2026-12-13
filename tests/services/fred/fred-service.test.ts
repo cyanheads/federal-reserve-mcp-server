@@ -119,6 +119,103 @@ describe('FredApiService', () => {
     expect(calledUrl).toContain('aggregation_method=avg');
   });
 
+  it.each<
+    [
+      string,
+      { realtime_start?: string; realtime_end?: string },
+      { realtime_start?: string; realtime_end?: string },
+    ]
+  >([
+    [
+      'both realtime bounds',
+      { realtime_start: '1776-07-04', realtime_end: '9999-12-31' },
+      { realtime_start: '1776-07-04', realtime_end: '9999-12-31' },
+    ],
+    ['realtime_start only', { realtime_start: '2025-08-01' }, { realtime_start: '2025-08-01' }],
+    ['realtime_end only', { realtime_end: '2025-08-01' }, { realtime_end: '2025-08-01' }],
+    ['neither realtime bound', {}, {}],
+  ])('getObservations forwards %s accurately', async (_label, realtimeParams, expected) => {
+    mockFetch.mockResolvedValueOnce(
+      makeOkResponse({
+        realtime_start: '1776-07-04',
+        realtime_end: '9999-12-31',
+        observation_start: '2025-04-01',
+        observation_end: '2025-04-01',
+        units: 'lin',
+        count: 1,
+        observations: [
+          {
+            realtime_start: '2025-07-30',
+            realtime_end: '2025-08-27',
+            date: '2025-04-01',
+            value: '23685.287',
+          },
+        ],
+      }),
+    );
+
+    const result = await service.getObservations(
+      { series_id: 'GDPC1', observation_start: '2025-04-01', ...realtimeParams },
+      ctx,
+    );
+
+    const query = new URL(mockFetch.mock.calls[0]?.[0] as string).searchParams;
+    expect(query.get('realtime_start')).toBe(expected.realtime_start ?? null);
+    expect(query.get('realtime_end')).toBe(expected.realtime_end ?? null);
+    expect(result.observations[0]).toEqual({
+      realtime_start: '2025-07-30',
+      realtime_end: '2025-08-27',
+      date: '2025-04-01',
+      value: '23685.287',
+    });
+  });
+
+  it.each([
+    [
+      'future realtime_start',
+      "Variable realtime_start can not be after today's date (2026-12-13) unless it's equal to the real-time max date 9999-12-31.",
+    ],
+    [
+      'non-lin units on multi-vintage range',
+      "If output_type is '1' and units is not 'lin', then realtime_start must equal realtime_end or vintage_dates may set only 1 date.",
+    ],
+    [
+      'pre-ALFRED series date',
+      "The series does not exist in ALFRED but may exist in FRED.  Try setting realtime_start and realtime_end to today's date or removing the realtime_start and realtime_end variables.",
+    ],
+    [
+      'frequency aggregation on multi-vintage range',
+      'Frequency aggregation is only available for output_type = 1 when variables realtime_start and realtime_end are equal.',
+    ],
+  ])(
+    'passes safe FRED HTTP 400 ALFRED diagnostic (%s) as ValidationError without misclassifying as series_not_found',
+    async (_label, message) => {
+      mockFetch.mockResolvedValueOnce(
+        Response.json(
+          { error_code: 400, error_message: `Bad Request.  ${message}` },
+          { status: 400 },
+        ),
+      );
+      const error = await service
+        .getObservations(
+          {
+            series_id: 'GDPC1',
+            realtime_start: '1776-07-04',
+            realtime_end: '1776-07-04',
+          },
+          ctx,
+        )
+        .catch((failure: unknown) => failure);
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        message,
+        data: { status: 400 },
+      });
+      expect(error).not.toHaveProperty('data.reason');
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it('throws when FRED returns an HTML error page (rate-limit detection)', async () => {
     mockFetch.mockResolvedValueOnce({
       ok: true,

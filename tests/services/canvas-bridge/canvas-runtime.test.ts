@@ -15,6 +15,7 @@ import {
   createMockContext,
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
+import type { AnyToolDefinition } from '@cyanheads/mcp-ts-core/tools';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resetServerConfig } from '@/config/server-config.js';
 import { fedreserveDataframeDescribeTool } from '@/mcp-server/tools/definitions/fedreserve-dataframe-describe.tool.js';
@@ -31,6 +32,13 @@ const seriesMetadataRoute = {
   match: /^https:\/\/fred\.example\.test\/series\?/,
   respond: () => Response.json({ seriess: [] }),
 };
+
+function withSharedState<T extends AnyToolDefinition>(toolDef: T, state: Context['state']): T {
+  return {
+    ...toolDef,
+    handler: (input, context) => toolDef.handler(input, { ...context, state }),
+  };
+}
 
 describe('installed canvas runtime', () => {
   let canvas: DataCanvas;
@@ -180,21 +188,9 @@ describe('installed canvas runtime', () => {
       http.install();
       try {
         const state = ctx().state;
-        const observationsTool: typeof fedreserveGetObservationsTool = {
-          ...fedreserveGetObservationsTool,
-          handler: (input, context) =>
-            fedreserveGetObservationsTool.handler(input, { ...context, state }),
-        };
-        const describeTool: typeof fedreserveDataframeDescribeTool = {
-          ...fedreserveDataframeDescribeTool,
-          handler: (input, context) =>
-            fedreserveDataframeDescribeTool.handler(input, { ...context, state }),
-        };
-        const queryTool: typeof fedreserveDataframeQueryTool = {
-          ...fedreserveDataframeQueryTool,
-          handler: (input, context) =>
-            fedreserveDataframeQueryTool.handler(input, { ...context, state }),
-        };
+        const observationsTool = withSharedState(fedreserveGetObservationsTool, state);
+        const describeTool = withSharedState(fedreserveDataframeDescribeTool, state);
+        const queryTool = withSharedState(fedreserveDataframeQueryTool, state);
         const result = await runToolContract(observationsTool, {
           series_ids: 'UNRATE',
         });
@@ -387,11 +383,7 @@ describe('installed canvas runtime', () => {
         if (cancelled) controller.abort();
         throw new Error('State store unavailable');
       });
-      const observationTool: typeof fedreserveGetObservationsTool = {
-        ...fedreserveGetObservationsTool,
-        handler: (input, request) =>
-          fedreserveGetObservationsTool.handler(input, { ...request, state: context.state }),
-      };
+      const observationTool = withSharedState(fedreserveGetObservationsTool, context.state);
       const http = createFetchMock([
         seriesMetadataRoute,
         {
@@ -499,10 +491,7 @@ describe('installed canvas runtime', () => {
     });
     expect(registered).toBeDefined();
     const name = registered!.tableName;
-    const queryTool: typeof fedreserveDataframeQueryTool = {
-      ...fedreserveDataframeQueryTool,
-      handler: (args, context) => fedreserveDataframeQueryTool.handler(args, { ...context, state }),
-    };
+    const queryTool = withSharedState(fedreserveDataframeQueryTool, state);
     const query = (input: z.input<typeof queryTool.input>) => runToolContract(queryTool, input);
     const cases = [
       { input: { sql: `SELECT i FROM ${name}`, preview: 2, row_limit: 20 }, count: 12, length: 2 },
@@ -567,15 +556,8 @@ describe('installed canvas runtime', () => {
 
   it('describes typed NULLs, empty tables, and chained columns from DuckDB', async () => {
     const state = ctx().state;
-    const queryTool: typeof fedreserveDataframeQueryTool = {
-      ...fedreserveDataframeQueryTool,
-      handler: (args, context) => fedreserveDataframeQueryTool.handler(args, { ...context, state }),
-    };
-    const describeTool: typeof fedreserveDataframeDescribeTool = {
-      ...fedreserveDataframeDescribeTool,
-      handler: (args, context) =>
-        fedreserveDataframeDescribeTool.handler(args, { ...context, state }),
-    };
+    const queryTool = withSharedState(fedreserveDataframeQueryTool, state);
+    const describeTool = withSharedState(fedreserveDataframeDescribeTool, state);
     const typed = [
       { name: 'v', type: 'DOUBLE', nullable: true },
       { name: 'amount', type: 'DECIMAL(10,2)', nullable: true },
@@ -748,5 +730,263 @@ describe('installed canvas runtime', () => {
     expect(result.isError).toBe(true);
     expect(JSON.stringify(result.structuredContent)).toContain('CANVAS_PROVIDER_TYPE=duckdb');
     expect(JSON.stringify(result.content)).toContain('CANVAS_PROVIDER_TYPE=duckdb');
+  });
+
+  it('includes dataset, notice, totalCount, and continuation message on staged paged DuckDB output', async () => {
+    const makeRows = (startYear: number, n: number) =>
+      Array.from({ length: n }, (_, index) => ({
+        date: new Date(Date.UTC(startYear, 0, index + 1)).toISOString().slice(0, 10),
+        value: (3 + (index % 10) * 0.1).toFixed(1),
+      }));
+    const http = createFetchMock([
+      seriesMetadataRoute,
+      {
+        match: /^https:\/\/fred\.example\.test\/series\/observations\?.*series_id=UNRATE/,
+        respond: () =>
+          Response.json({
+            units: 'lin',
+            count: 947,
+            observations: makeRows(1948, 50),
+          }),
+      },
+      {
+        match: /^https:\/\/fred\.example\.test\/series\/observations\?.*series_id=U6RATE/,
+        respond: () =>
+          Response.json({
+            units: 'lin',
+            count: 395,
+            observations: makeRows(1994, 50),
+          }),
+      },
+    ]);
+    http.install();
+    try {
+      const state = ctx().state;
+      const observationsTool = withSharedState(fedreserveGetObservationsTool, state);
+      const queryTool = withSharedState(fedreserveDataframeQueryTool, state);
+      const result = await runToolContract(observationsTool, {
+        series_ids: ['UNRATE', 'U6RATE'],
+        limit: 50,
+      });
+      expect(result.isError).toBeFalsy();
+      const output = fedreserveGetObservationsTool.output.parse(result.structuredContent);
+      expect(output.dataset).toMatchObject({ row_count: 100, preview_rows: 20, truncated: false });
+      expect(result.structuredContent).toHaveProperty('totalCount', 1342);
+      expect(result.structuredContent).toHaveProperty(
+        'notice',
+        expect.stringContaining(`Staged 100 rows in ${output.dataset!.name}`),
+      );
+      expect(output.message).toBe(
+        'Keep the same filters, sort_order asc and limit 50. Request each series with its next offset (UNRATE: 50, U6RATE: 50).',
+      );
+      expect(JSON.stringify(result.content)).toContain(output.message);
+      expect(JSON.stringify(result.content)).toContain('1342 total');
+
+      const queried = await runToolContract(queryTool, {
+        sql: `SELECT series_id, COUNT(*) AS n FROM ${output.dataset!.name} GROUP BY series_id ORDER BY series_id`,
+      });
+      expect(queried.isError).toBeFalsy();
+      expect(fedreserveDataframeQueryTool.output.parse(queried.structuredContent).rows).toEqual([
+        { series_id: 'U6RATE', n: '50' },
+        { series_id: 'UNRATE', n: '50' },
+      ]);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('stages 3 VARCHAR columns by default and 5 nullable VARCHAR columns with query_params when realtime dates are set', async () => {
+    const http = createFetchMock([
+      seriesMetadataRoute,
+      {
+        match: /^https:\/\/fred\.example\.test\/series\/observations\?.*series_id=GDPC1/,
+        respond: () =>
+          Response.json({
+            realtime_start: '1776-07-04',
+            realtime_end: '9999-12-31',
+            units: 'lin',
+            count: 2,
+            observations: [
+              {
+                realtime_start: '2025-07-30',
+                realtime_end: '2025-08-27',
+                date: '2025-04-01',
+                value: '23685.287',
+              },
+              {
+                realtime_start: '2025-08-28',
+                date: '2025-04-01',
+                value: '23703.782',
+              },
+            ],
+          }),
+      },
+      {
+        match: /^https:\/\/fred\.example\.test\/series\/observations\?.*series_id=UNRATE/,
+        respond: () =>
+          Response.json({
+            realtime_start: '1776-07-04',
+            realtime_end: '9999-12-31',
+            units: 'lin',
+            count: 1,
+            observations: [
+              {
+                realtime_start: '2025-05-02',
+                realtime_end: '9999-12-31',
+                date: '2025-04-01',
+                value: '4.2',
+              },
+            ],
+          }),
+      },
+    ]);
+    http.install();
+    try {
+      const state = ctx().state;
+      const observationsTool = withSharedState(fedreserveGetObservationsTool, state);
+      const describeTool = withSharedState(fedreserveDataframeDescribeTool, state);
+      const queryTool = withSharedState(fedreserveDataframeQueryTool, state);
+
+      const defaultRes = await runToolContract(observationsTool, {
+        series_ids: ['GDPC1', 'UNRATE'],
+      });
+      const defaultName = fedreserveGetObservationsTool.output.parse(defaultRes.structuredContent)
+        .dataset!.name;
+      const defaultDesc = await runToolContract(describeTool, { name: defaultName });
+      expect(defaultDesc.structuredContent).toMatchObject({
+        dataframes: [
+          {
+            name: defaultName,
+            query_params: { series_ids: ['GDPC1', 'UNRATE'] },
+            column_schema: [
+              { name: 'series_id', type: 'VARCHAR', nullable: true },
+              { name: 'date', type: 'VARCHAR', nullable: true },
+              { name: 'value', type: 'VARCHAR', nullable: true },
+            ],
+          },
+        ],
+      });
+
+      const vintageRes = await runToolContract(observationsTool, {
+        series_ids: ['GDPC1', 'UNRATE'],
+        realtime_start: '1776-07-04',
+        realtime_end: '9999-12-31',
+      });
+      expect(vintageRes.isError).toBeFalsy();
+      const vintageOut = fedreserveGetObservationsTool.output.parse(vintageRes.structuredContent);
+      const vintageName = vintageOut.dataset!.name;
+      const vintageDesc = await runToolContract(describeTool, { name: vintageName });
+      expect(vintageDesc.structuredContent).toMatchObject({
+        dataframes: [
+          {
+            name: vintageName,
+            row_count: 3,
+            query_params: {
+              series_ids: ['GDPC1', 'UNRATE'],
+              realtime_start: '1776-07-04',
+              realtime_end: '9999-12-31',
+            },
+            column_schema: [
+              { name: 'series_id', type: 'VARCHAR', nullable: true },
+              { name: 'date', type: 'VARCHAR', nullable: true },
+              { name: 'value', type: 'VARCHAR', nullable: true },
+              { name: 'realtime_start', type: 'VARCHAR', nullable: true },
+              { name: 'realtime_end', type: 'VARCHAR', nullable: true },
+            ],
+          },
+        ],
+      });
+
+      const queried = await runToolContract(queryTool, {
+        sql: `SELECT series_id, date, value, realtime_start, realtime_end FROM ${vintageName} WHERE series_id = 'GDPC1' ORDER BY realtime_start`,
+      });
+      expect(queried.isError).toBeFalsy();
+      expect(fedreserveDataframeQueryTool.output.parse(queried.structuredContent).rows).toEqual([
+        {
+          series_id: 'GDPC1',
+          date: '2025-04-01',
+          value: '23685.287',
+          realtime_start: '2025-07-30',
+          realtime_end: '2025-08-27',
+        },
+        {
+          series_id: 'GDPC1',
+          date: '2025-04-01',
+          value: '23703.782',
+          realtime_start: '2025-08-28',
+          realtime_end: null,
+        },
+      ]);
+
+      const oneSidedRes = await runToolContract(observationsTool, {
+        series_ids: ['GDPC1', 'UNRATE'],
+        realtime_start: '2025-08-01',
+      });
+      const oneSidedName = fedreserveGetObservationsTool.output.parse(oneSidedRes.structuredContent)
+        .dataset!.name;
+      const oneSidedDesc = await runToolContract(describeTool, { name: oneSidedName });
+      expect(oneSidedDesc.structuredContent).toMatchObject({
+        dataframes: [
+          {
+            name: oneSidedName,
+            query_params: { series_ids: ['GDPC1', 'UNRATE'], realtime_start: '2025-08-01' },
+            column_schema: [
+              { name: 'series_id', type: 'VARCHAR', nullable: true },
+              { name: 'date', type: 'VARCHAR', nullable: true },
+              { name: 'value', type: 'VARCHAR', nullable: true },
+              { name: 'realtime_start', type: 'VARCHAR', nullable: true },
+              { name: 'realtime_end', type: 'VARCHAR', nullable: true },
+            ],
+          },
+        ],
+      });
+
+      // 3 calls * 2 series * 2 endpoints (/series + /series/observations) = 12 HTTP requests
+      expect(http.calls).toHaveLength(12);
+      const seriesCalls = http.calls.filter(
+        ({ request }) => new URL(request.url).pathname === '/series',
+      );
+      expect(seriesCalls).toHaveLength(6);
+      for (const { request } of seriesCalls) {
+        const params = new URL(request.url).searchParams;
+        expect(params.has('realtime_start')).toBe(false);
+        expect(params.has('realtime_end')).toBe(false);
+      }
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('surfaces the tool recovery hint instead of the provider hint on register_as_clash', async () => {
+    const state = ctx().state;
+    const queryTool = withSharedState(fedreserveDataframeQueryTool, state);
+
+    const first = await runToolContract(queryTool, {
+      sql: 'SELECT 1 AS a',
+      register_as: 'clash_target',
+    });
+    expect(first.isError).toBeFalsy();
+
+    const clash = await runToolContract(queryTool, {
+      sql: 'SELECT 2 AS a',
+      register_as: 'clash_target',
+    });
+    expect(clash.isError).toBe(true);
+    expect(clash.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'register_as_clash',
+          tableName: 'clash_target',
+          recovery: {
+            hint: 'Choose a different register_as name, or list active tables with fedreserve_dataframe_describe.',
+          },
+        },
+      },
+    });
+    const text = JSON.stringify(clash.content);
+    expect(text).toContain(
+      'Choose a different register_as name, or list active tables with fedreserve_dataframe_describe.',
+    );
+    expect(text).not.toContain("this server's dataframe-describe tool");
   });
 });

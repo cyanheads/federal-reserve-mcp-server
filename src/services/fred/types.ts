@@ -26,6 +26,8 @@ export interface RawFredSeries {
 
 export interface RawFredObservation {
   date: string;
+  realtime_end?: string;
+  realtime_start?: string;
   value: string;
 }
 
@@ -73,6 +75,8 @@ export interface FredObservationsResponse {
   offset: number;
   order_by: string;
   output_type: number;
+  realtime_end?: string;
+  realtime_start?: string;
   sort_order: string;
   units: string;
 }
@@ -130,6 +134,8 @@ export interface FredSeriesMeta {
 
 export interface FredObservation {
   date: string;
+  realtime_end?: string;
+  realtime_start?: string;
   value: string;
 }
 

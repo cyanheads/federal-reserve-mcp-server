@@ -41,6 +41,8 @@ export interface GetObservationsParams {
   observation_end?: string;
   observation_start?: string;
   offset?: number;
+  realtime_end?: string;
+  realtime_start?: string;
   series_id: string;
   sort_order?: 'asc' | 'desc';
   units?: string;
@@ -150,6 +152,8 @@ export class FredApiService {
     });
     if (params.observation_start) query.set('observation_start', params.observation_start);
     if (params.observation_end) query.set('observation_end', params.observation_end);
+    if (params.realtime_start) query.set('realtime_start', params.realtime_start);
+    if (params.realtime_end) query.set('realtime_end', params.realtime_end);
     if (params.units) query.set('units', params.units);
     if (params.frequency) query.set('frequency', params.frequency);
     if (params.aggregation_method) query.set('aggregation_method', params.aggregation_method);
