@@ -6,6 +6,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import { OptionalIsoDateSchema } from '@/mcp-server/tools/optional-iso-date.js';
 import { getFredApiService } from '@/services/fred/fred-service.js';
 
 export const fedreserveListReleaseDatesTool = tool('fedreserve_list_release_dates', {
@@ -24,16 +25,12 @@ export const fedreserveListReleaseDatesTool = tool('fedreserve_list_release_date
   ],
 
   input: z.object({
-    start_date: z.iso
-      .date()
-      .optional()
-      .describe('Inclusive first date, YYYY-MM-DD. Defaults to today in UTC.'),
-    end_date: z.iso
-      .date()
-      .optional()
-      .describe(
-        'Inclusive last date, YYYY-MM-DD. Defaults to seven calendar days after start_date.',
-      ),
+    start_date: OptionalIsoDateSchema.describe(
+      'Inclusive first date, YYYY-MM-DD. Defaults to today in UTC.',
+    ),
+    end_date: OptionalIsoDateSchema.describe(
+      'Inclusive last date, YYYY-MM-DD. Defaults to seven calendar days after start_date.',
+    ),
     limit: z
       .number()
       .int()

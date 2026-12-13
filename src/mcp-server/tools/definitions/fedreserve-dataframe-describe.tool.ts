@@ -1,7 +1,7 @@
 /**
- * @fileoverview List canvas dataframes materialized by fedreserve_get_observations,
- * with provenance, TTL, column schema, and row count. Lazy-sweeps expired
- * tables before responding.
+ * @fileoverview List active canvas dataframes created by fedreserve_get_observations
+ * spills or registered via fedreserve_dataframe_query (register_as), with provenance,
+ * TTL, column schema, and row count. Lazy-sweeps expired tables before responding.
  * @module mcp-server/tools/definitions/fedreserve-dataframe-describe
  */
 
@@ -13,7 +13,7 @@ import { getCanvasBridge } from '@/services/canvas-bridge/canvas-bridge.js';
 export const fedreserveDataframeDescribeTool = tool('fedreserve_dataframe_describe', {
   title: 'Describe FRED Dataframes',
   description:
-    'List canvas dataframes materialized by fedreserve_get_observations, with provenance, TTL, column schema, and row count. Optionally filter to a single dataframe by name. Unavailable when the server sets CANVAS_PROVIDER_TYPE=none.',
+    'List active canvas dataframes created by fedreserve_get_observations spills (df_<id> handles) or registered via fedreserve_dataframe_query register_as (caller-selected names), with provenance, TTL, column schema, and row count. Optionally filter to a single dataframe by name. Unavailable when the server sets CANVAS_PROVIDER_TYPE=none.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
 
   errors: [

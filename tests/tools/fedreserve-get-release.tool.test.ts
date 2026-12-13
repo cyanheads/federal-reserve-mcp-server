@@ -362,15 +362,202 @@ describe('fedreserveGetReleaseTool', () => {
         data: {
           reason: 'ambiguous_release_search',
           search_alternatives: alternatives,
-          recovery: { hint: expect.any(String) },
+          total_matches: 2,
+          recovery: { hint: expect.stringContaining('release_id') },
         },
       },
     });
-    for (const alternative of alternatives)
-      expect(JSON.stringify(result.content)).toContain(alternative.name);
-    expect(JSON.stringify(result.content)).not.toContain('&#32;');
-    expect(JSON.stringify(result.content)).toContain('Recovery:');
+    const errorData = (result.structuredContent as { error: { data: Record<string, unknown> } })
+      .error.data;
+    expect(errorData).not.toHaveProperty('truncated');
+    const hint = (errorData.recovery as { hint: string }).hint;
+    expect(hint).not.toMatch(/\b(?:below|above)\b/i);
+    expect(hint).toContain('release_search');
+    expect(hint).toContain('fedreserve_get_series');
+    expect(hint).toContain('include_release: true');
+    const text = (result.content[0] as { text: string }).text;
+    expect(text).toContain('Matching releases:');
+    expect(text).not.toContain('showing first 10');
+    for (const alternative of alternatives) expect(text).toContain(alternative.name);
+    expect(text).not.toContain('&#32;');
+    expect(text).toContain('Recovery:');
     expect(mockGetRelease).not.toHaveBeenCalled();
+  });
+
+  it('keeps Matching releases unadorned at the exact 10-match boundary without truncated', async () => {
+    const tenMatches = Array.from({ length: 10 }, (_, idx) => ({
+      id: idx + 1,
+      name: `Employment Release ${idx + 1}`,
+    }));
+    mockGetAllReleases.mockResolvedValueOnce({ releases: tenMatches });
+    const result = await runToolContract(fedreserveGetReleaseTool, {
+      release_search: 'employment',
+    });
+    expect(result.isError).toBe(true);
+    const errorData = (result.structuredContent as { error: { data: Record<string, unknown> } })
+      .error.data;
+    expect(errorData.search_alternatives).toHaveLength(10);
+    expect(errorData.total_matches).toBe(10);
+    expect(errorData).not.toHaveProperty('truncated');
+    const text = (result.content[0] as { text: string }).text;
+    expect(text).toContain('Matching releases:');
+    expect(text).not.toContain('showing first 10');
+  });
+
+  it('discloses truncation on both surfaces when more than 10 releases match', async () => {
+    const fifteenMatches = [
+      { id: 11, name: 'Employment Cost Index' },
+      { id: 50, name: 'Employment Situation' },
+      { id: 112, name: 'State Employment and Unemployment' },
+      { id: 113, name: 'Metropolitan Area Employment and Unemployment' },
+      { id: 116, name: 'Unemployment in States and Local Areas (all other areas)' },
+      { id: 138, name: 'BEA Regions Employment and Unemployment' },
+      { id: 180, name: 'Unemployment Insurance Weekly Claims Report' },
+      { id: 194, name: 'ADP National Employment Report' },
+      { id: 202, name: 'International Unemployment Rates and Employment Indexes' },
+      { id: 298, name: 'Texas Employment Data' },
+      { id: 308, name: 'State and Metro Area Employment, Hours, and Earnings' },
+      { id: 362, name: 'Quarterly Census of Employment and Wages' },
+      { id: 371, name: 'Hornstein-Kudlyak-Lange Non-Employment Index' },
+      { id: 469, name: 'State Unemployment Insurance Weekly Claims Report' },
+      {
+        id: 738,
+        name: 'Quits and Layoffs to Nonemployment Based on the Consumer Population Survey (CPS)',
+      },
+    ];
+    mockGetAllReleases.mockResolvedValueOnce({ releases: fifteenMatches });
+    const result = await runToolContract(fedreserveGetReleaseTool, {
+      release_search: 'employment',
+    });
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        message: expect.stringContaining(
+          'Matching releases (showing first 10 of 15; narrow release_search to see others):',
+        ),
+        data: {
+          reason: 'ambiguous_release_search',
+          search_alternatives: fifteenMatches.slice(0, 10),
+          total_matches: 15,
+          truncated: true,
+        },
+      },
+    });
+    const text = (result.content[0] as { text: string }).text;
+    expect(text).toContain(
+      'Matching releases (showing first 10 of 15; narrow release_search to see others):',
+    );
+    expect(text).toContain('Texas Employment Data (ID: 298)');
+    expect(text).not.toContain('Quarterly Census of Employment and Wages');
+    expect(mockGetRelease).not.toHaveBeenCalled();
+  });
+
+  it('still resolves an exact release name match when more than 10 substring matches exist', async () => {
+    const matches = [
+      { id: 50, name: 'Employment Situation' },
+      ...Array.from({ length: 12 }, (_, idx) => ({
+        id: 100 + idx,
+        name: `Employment Situation Supplement ${idx + 1}`,
+      })),
+    ];
+    mockGetAllReleases.mockResolvedValueOnce({ releases: matches });
+    mockGetRelease.mockResolvedValueOnce({ releases: [{ id: 50, name: 'Employment Situation' }] });
+    mockGetReleaseSeries.mockResolvedValueOnce(RAW_SERIES_RESP);
+    mockGetReleaseDates.mockResolvedValueOnce({ release_dates: [] });
+
+    const result = await runToolContract(fedreserveGetReleaseTool, {
+      release_search: 'employment situation',
+    });
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({ release: { id: 50 } });
+  });
+
+  it('returns optional observation range on release series and omits absent or empty bounds', async () => {
+    mockGetRelease.mockResolvedValueOnce({
+      releases: [{ id: 10, name: 'Consumer Price Index' }],
+    });
+    mockGetReleaseSeries.mockResolvedValueOnce({
+      count: 5,
+      seriess: [
+        {
+          id: 'CPIAUCSL',
+          title: 'Consumer Price Index for All Urban Consumers',
+          units: 'Index 1982-1984=100',
+          frequency: 'Monthly',
+          seasonal_adjustment: 'Seasonally Adjusted',
+          observation_start: '1947-01-01',
+          observation_end: '2026-11-01',
+          last_updated: '2026-12-10 08:03:39-06',
+        },
+        {
+          id: 'STARTONLY',
+          title: 'Start Only',
+          units: 'Index',
+          frequency: 'Monthly',
+          seasonal_adjustment: 'Not Seasonally Adjusted',
+          observation_start: '1957-01-01',
+          observation_end: '',
+          last_updated: '2026-12-10',
+        },
+        {
+          id: 'ENDONLY',
+          title: 'End Only',
+          units: 'Index',
+          frequency: 'Monthly',
+          seasonal_adjustment: 'Not Seasonally Adjusted',
+          observation_start: '',
+          observation_end: '2026-11-01',
+          last_updated: '2026-12-10',
+        },
+        {
+          id: 'NORANGE',
+          title: 'No Range',
+          units: 'Index',
+          frequency: 'Monthly',
+          seasonal_adjustment: 'Not Seasonally Adjusted',
+          last_updated: '2026-12-10',
+        },
+        {
+          id: 'MDESC',
+          title: 'Escaped Range',
+          units: 'Index',
+          frequency: 'Monthly',
+          seasonal_adjustment: 'Not Seasonally Adjusted',
+          observation_start: '1947*01*01',
+          observation_end: '2026[11]',
+          last_updated: '2026-12-10',
+        },
+      ],
+    });
+    mockGetReleaseDates.mockResolvedValueOnce({ release_dates: [] });
+
+    const result = await runToolContract(fedreserveGetReleaseTool, { release_id: 10 });
+    expect(result.isError).toBeFalsy();
+    const parsed = fedreserveGetReleaseTool.output.parse(result.structuredContent);
+    expect(parsed.series[0]).toMatchObject({
+      observation_start: '1947-01-01',
+      observation_end: '2026-11-01',
+    });
+    expect(parsed.series[1]?.observation_start).toBe('1957-01-01');
+    expect(parsed.series[1]).not.toHaveProperty('observation_end');
+    expect(parsed.series[2]).not.toHaveProperty('observation_start');
+    expect(parsed.series[2]?.observation_end).toBe('2026-11-01');
+    expect(parsed.series[3]).not.toHaveProperty('observation_start');
+    expect(parsed.series[3]).not.toHaveProperty('observation_end');
+    expect(parsed.series[4]).toMatchObject({
+      observation_start: '1947*01*01',
+      observation_end: '2026[11]',
+    });
+
+    const text = (result.content[0] as { text: string }).text;
+    expect(text).toContain('range 1947-01-01 → 2026-11-01, updated 2026-12-10 08:03:39-06)');
+    expect(text).toContain('range 1957-01-01 → ?, updated 2026-12-10)');
+    expect(text).toContain('range ? → 2026-11-01, updated 2026-12-10)');
+    expect(text).toContain(
+      'No Range (Index, Monthly, Not Seasonally Adjusted, updated 2026-12-10)',
+    );
+    expect(text).not.toContain('? → ?');
+    expect(text).toContain(String.raw`range 1947\*01\*01 → 2026\[11\], updated 2026-12-10)`);
   });
 
   it('throws release_not_found when search matches nothing', async () => {

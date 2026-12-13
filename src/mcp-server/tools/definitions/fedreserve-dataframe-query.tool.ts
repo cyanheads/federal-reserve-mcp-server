@@ -1,9 +1,9 @@
 /**
- * @fileoverview Run a single-statement SELECT against canvas dataframes
- * registered by fedreserve_get_observations. Layered SQL gate: framework
- * (single-statement → SELECT only → plan-walk allowlist + denied table
- * functions) plus bridge-layer deny on DuckDB system catalogs. Optional
- * register_as chains the result as a new dataframe with a fresh TTL.
+ * @fileoverview Run a single-statement SELECT against active canvas dataframes
+ * (fedreserve_get_observations spills and fedreserve_dataframe_query register_as
+ * tables). Layered SQL gate: framework (single-statement → SELECT only → plan-walk
+ * allowlist + denied table functions) plus bridge-layer deny on DuckDB system
+ * catalogs. Optional register_as chains the result as a new dataframe with a fresh TTL.
  * @module mcp-server/tools/definitions/fedreserve-dataframe-query
  */
 
@@ -15,7 +15,7 @@ import { getCanvasBridge } from '@/services/canvas-bridge/canvas-bridge.js';
 export const fedreserveDataframeQueryTool = tool('fedreserve_dataframe_query', {
   title: 'Query FRED Dataframes',
   description:
-    'Run a single-statement SELECT against canvas dataframes registered by fedreserve_get_observations. Standard DuckDB SQL — joins, aggregates, window functions, CTEs all supported. Reference dataframes by the df_<id> handles returned from fedreserve_get_observations or listed by fedreserve_dataframe_describe. Read-only: writes, DDL, DROP, COPY, PRAGMA, ATTACH, and external-file table functions are rejected. System catalogs are denied at the bridge layer. Optional register_as chains the result as a new dataframe with a fresh TTL. Unavailable when the server sets CANVAS_PROVIDER_TYPE=none.',
+    'Run a single-statement SELECT against active canvas dataframes created by fedreserve_get_observations spills or registered via fedreserve_dataframe_query register_as. Standard DuckDB SQL — joins, aggregates, window functions, CTEs all supported. Reference dataframes by their df_<id> handles from fedreserve_get_observations, caller-selected register_as names from fedreserve_dataframe_query, or any active name listed by fedreserve_dataframe_describe. Read-only: writes, DDL, DROP, COPY, PRAGMA, ATTACH, and external-file table functions are rejected. System catalogs are denied at the bridge layer. Optional register_as chains the result as a new dataframe with a fresh TTL. Unavailable when the server sets CANVAS_PROVIDER_TYPE=none.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
 
   errors: [
@@ -23,7 +23,8 @@ export const fedreserveDataframeQueryTool = tool('fedreserve_dataframe_query', {
       reason: 'register_as_clash',
       code: JsonRpcErrorCode.ValidationError,
       when: 'A table already uses the requested register_as name.',
-      recovery: 'Choose a different register_as name.',
+      recovery:
+        'Choose a different register_as name, or list active tables with fedreserve_dataframe_describe.',
     },
     {
       reason: 'canvas_unavailable',
@@ -39,7 +40,7 @@ export const fedreserveDataframeQueryTool = tool('fedreserve_dataframe_query', {
       .string()
       .min(1)
       .describe(
-        'Single-statement SELECT against df_<id> tables. Standard DuckDB SQL — joins, aggregates, window functions, CTEs all supported. BIGINT columns (COUNT/SUM results) serialize as JSON strings — CAST(col AS DOUBLE) in projections for inline arithmetic.',
+        'Single-statement SELECT against active canvas dataframes (df_<id> handles from fedreserve_get_observations or caller-selected register_as tables from fedreserve_dataframe_query). Standard DuckDB SQL — joins, aggregates, window functions, CTEs all supported. BIGINT columns (COUNT/SUM results) serialize as JSON strings — CAST(col AS DOUBLE) in projections for inline arithmetic.',
       ),
     register_as: z
       .string()
@@ -115,10 +116,12 @@ export const fedreserveDataframeQueryTool = tool('fedreserve_dataframe_query', {
       .catch((error: unknown) => {
         ctx.signal.throwIfAborted();
         if (error instanceof McpError && error.data?.reason === 'register_as_clash') {
+          const tableName =
+            typeof error.data.tableName === 'string' ? error.data.tableName : input.register_as;
           throw ctx.fail(
             'register_as_clash',
-            `A canvas table named "${input.register_as}" already exists.`,
-            error.data,
+            `A canvas table named "${tableName ?? ''}" already exists.`,
+            tableName !== undefined ? { tableName } : undefined,
             { cause: error },
           );
         }
@@ -144,13 +147,23 @@ export const fedreserveDataframeQueryTool = tool('fedreserve_dataframe_query', {
 
   format: (result) => {
     const capNotice = result.truncated
-      ? `Result capped at ${result.row_count} ${result.row_count === 1 ? 'row' : 'rows'}. Narrow the query or use \`register_as\` to materialize the full result.`
+      ? `Result capped at ${result.row_count} ${result.row_count === 1 ? 'row' : 'rows'} (truncated). Narrow the query or use \`register_as\` to materialize the full result.`
       : '';
+    const seen = new Set(result.columns);
+    const tableColumns = [...result.columns];
+    for (const row of result.rows) {
+      for (const key of Object.keys(row)) {
+        if (!seen.has(key)) {
+          seen.add(key);
+          tableColumns.push(key);
+        }
+      }
+    }
     // Markdown normalizes line breaks and NULs, and cannot distinguish SQL NULL from empty cells.
     const needsJson = (value: string) => /[\n\r]/.test(value) || value.includes('\0');
     if (
       (result.registered_as !== undefined && needsJson(result.registered_as)) ||
-      result.columns.some(needsJson) ||
+      tableColumns.some(needsJson) ||
       result.rows.some((row) =>
         Object.values(row).some(
           (value) => value === null || (typeof value === 'string' && needsJson(value)),
@@ -186,11 +199,11 @@ export const fedreserveDataframeQueryTool = tool('fedreserve_dataframe_query', {
       return [{ type: 'text', text: lines.join('\n') }];
     }
 
-    const header = `| ${result.columns.map(escapeMarkdownInline).join(' | ')} |`;
-    const sep = `| ${result.columns.map(() => '---').join(' | ')} |`;
+    const header = `| ${tableColumns.map(escapeMarkdownInline).join(' | ')} |`;
+    const sep = `| ${tableColumns.map(() => '---').join(' | ')} |`;
     lines.push(header, sep);
     for (const row of result.rows) {
-      const cells = result.columns.map((c) => {
+      const cells = tableColumns.map((c) => {
         const v = row[c];
         if (v === null || v === undefined) return '';
         if (typeof v === 'string') return escapeMarkdownInline(v);

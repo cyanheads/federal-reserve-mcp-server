@@ -92,27 +92,70 @@ describe('fedreserveDataframeQueryTool', () => {
     expect(result.expires_at).toBe('2026-05-22T10:00:00.000Z');
   });
 
-  it('guides callers to choose a fresh name when registration collides', async () => {
+  it('guides callers to choose a fresh name when registration collides and overrides framework recovery hint', async () => {
     mockQuery.mockRejectedValueOnce(
       new McpError(JsonRpcErrorCode.ValidationError, 'Drop it before reusing the name.', {
         reason: 'register_as_clash',
-        tableName: 'my_table',
+        tableName: 'dgs10_typed',
+        recovery: {
+          hint: "A table or view with this name is already staged on the canvas. Use another name for the result, or query the staged one if it holds what you need — list what is staged with this server's dataframe-describe tool.",
+        },
       }),
     );
     const result = await runToolContract(fedreserveDataframeQueryTool, {
-      sql: 'SELECT 1',
-      register_as: 'my_table',
+      sql: 'SELECT 1 AS a',
+      register_as: 'dgs10_typed',
     });
+    const expectedHint =
+      'Choose a different register_as name, or list active tables with fedreserve_dataframe_describe.';
     expect(result.structuredContent).toMatchObject({
       error: {
         data: {
           reason: 'register_as_clash',
-          tableName: 'my_table',
-          recovery: { hint: expect.stringContaining('different') },
+          tableName: 'dgs10_typed',
+          recovery: { hint: expectedHint },
         },
       },
     });
-    expect(JSON.stringify(result.content)).not.toContain('Drop it');
+    const text = JSON.stringify(result.content);
+    expect(text).toContain(expectedHint);
+    expect(text).not.toContain("this server's dataframe-describe tool");
+    expect(text).not.toContain('Drop it');
+  });
+
+  it('falls back to input.register_as when provider register_as_clash omits tableName', async () => {
+    mockQuery.mockRejectedValueOnce(
+      new McpError(JsonRpcErrorCode.ValidationError, 'Already exists.', {
+        reason: 'register_as_clash',
+        recovery: { hint: 'framework hint' },
+      }),
+    );
+    const result = await runToolContract(fedreserveDataframeQueryTool, {
+      sql: 'SELECT 1 AS a',
+      register_as: 'fallback_table',
+    });
+    const expectedHint =
+      'Choose a different register_as name, or list active tables with fedreserve_dataframe_describe.';
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'register_as_clash',
+          tableName: 'fallback_table',
+          recovery: { hint: expectedHint },
+        },
+      },
+    });
+    expect(JSON.stringify(result.content)).not.toContain('framework hint');
+  });
+
+  it('documents both df_<id> spills and register_as tables in tool and sql descriptions', () => {
+    expect(fedreserveDataframeQueryTool.description).toContain('fedreserve_get_observations');
+    expect(fedreserveDataframeQueryTool.description).toContain('fedreserve_dataframe_query');
+    expect(fedreserveDataframeQueryTool.description).toContain('register_as');
+    expect(fedreserveDataframeQueryTool.description).toContain('df_<id>');
+    const sqlDesc = fedreserveDataframeQueryTool.input.shape.sql.description ?? '';
+    expect(sqlDesc).toContain('df_<id>');
+    expect(sqlDesc).toContain('register_as');
   });
 
   it('throws canvas_unavailable when bridge not configured', async () => {
@@ -197,6 +240,54 @@ describe('fedreserveDataframeQueryTool', () => {
       rows: [],
     });
     expect((blocks[0] as { text: string }).text).toContain('_No rows._');
+  });
+
+  it('marks truncated Markdown results across both structuredContent and content[]', async () => {
+    mockQuery.mockResolvedValueOnce({
+      result: {
+        columns: ['date', 'value'],
+        rowCount: 1,
+        truncated: true,
+        rows: [{ date: '2020-01-01', value: '3.5' }],
+      },
+    });
+    const result = await runToolContract(fedreserveDataframeQueryTool, {
+      sql: 'SELECT date, value FROM df_ABC12_DEF34',
+      row_limit: 1,
+    });
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      columns: ['date', 'value'],
+      row_count: 1,
+      truncated: true,
+      rows: [{ date: '2020-01-01', value: '3.5' }],
+    });
+    const text = (result.content[0] as { text: string }).text;
+    expect(text).toContain('Result capped at 1 row (truncated).');
+    expect(text).toContain('| 2020-01-01 | 3.5 |');
+  });
+
+  it('format renders row entries whose keys are absent from columns', () => {
+    const blocks = fedreserveDataframeQueryTool.format!({
+      columns: ['date'],
+      row_count: 1,
+      rows: [{ date: '2020-01-01', extra: 'surplus_val' }],
+    });
+    const text = (blocks[0] as { text: string }).text;
+    expect(text).toContain('| date | extra |');
+    expect(text).toContain('| 2020-01-01 | surplus_val |');
+  });
+
+  it('format falls back to JSON when a surplus row key contains a line break', () => {
+    const result = {
+      columns: ['date'],
+      row_count: 1,
+      rows: [{ date: '2020-01-01', 'extra\nkey': 'surplus_val' }],
+    };
+    const [block] = fedreserveDataframeQueryTool.format!(result);
+    const text = (block as { text: string }).text;
+    expect(text).toMatch(/^```json\n/);
+    expect(JSON.parse(text.slice(8, text.lastIndexOf('```')))).toEqual(result);
   });
 
   /**

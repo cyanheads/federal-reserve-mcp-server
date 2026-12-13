@@ -92,6 +92,35 @@ describe('fedreserveDataframeDescribeTool', () => {
     expect(text).toContain('fedreserve_get_observations');
   });
 
+  it('describes custom-named tables created via fedreserve_dataframe_query register_as', async () => {
+    mockDescribe.mockResolvedValueOnce([
+      {
+        tableName: 'dgs10_typed',
+        sourceTool: 'fedreserve_dataframe_query',
+        queryParams: { sql: 'SELECT 1 AS a' },
+        createdAt: '2026-12-13T20:05:53.113Z',
+        expiresAt: '2026-12-14T20:05:53.113Z',
+        rowCount: 1,
+        truncated: false,
+        maxRows: undefined,
+        columnSchema: [{ name: 'a', type: 'INTEGER', nullable: true }],
+      },
+    ]);
+    const result = await runToolContract(fedreserveDataframeDescribeTool, {});
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      dataframes: [{ name: 'dgs10_typed', source_tool: 'fedreserve_dataframe_query' }],
+    });
+    expect(JSON.stringify(result.content)).toContain('dgs10_typed');
+    expect(JSON.stringify(result.content)).toContain('fedreserve_dataframe_query');
+  });
+
+  it('documents both fedreserve_get_observations and fedreserve_dataframe_query sources', () => {
+    expect(fedreserveDataframeDescribeTool.description).toContain('fedreserve_get_observations');
+    expect(fedreserveDataframeDescribeTool.description).toContain('fedreserve_dataframe_query');
+    expect(fedreserveDataframeDescribeTool.description).toContain('register_as');
+  });
+
   it('format shows "No active dataframes" for empty result', () => {
     const blocks = fedreserveDataframeDescribeTool.format!({ dataframes: [] });
     const text = (blocks[0] as { text: string }).text;

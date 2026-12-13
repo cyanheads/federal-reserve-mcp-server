@@ -11,6 +11,8 @@ import { FredDomainError } from '@/services/fred/fred-error.js';
 import { getFredApiService } from '@/services/fred/fred-service.js';
 import type { FredReleaseResponse } from '@/services/fred/types.js';
 
+const MAX_SEARCH_ALTERNATIVES = 10;
+
 const ReleaseDatesSchema = z.object({
   release_dates: z.array(z.object({ date: z.string() })),
 });
@@ -41,7 +43,7 @@ export const fedreserveGetReleaseTool = tool('fedreserve_get_release', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'release_search matched multiple releases with similar names.',
       recovery:
-        'Use a matching release_id below, or call fedreserve_get_series with include_release: true if you know a series ID.',
+        'Retry with a listed release_id, narrow release_search to refine the matches, or call fedreserve_get_series with include_release: true if you know a series ID.',
     },
   ],
 
@@ -104,6 +106,11 @@ export const fedreserveGetReleaseTool = tool('fedreserve_get_release', {
             frequency: z.string().describe('Data frequency.'),
             seasonal_adjustment: z.string().describe('Seasonal adjustment status.'),
             last_updated: z.string().describe('ISO 8601 last update date.'),
+            observation_start: z
+              .string()
+              .optional()
+              .describe('Earliest available observation date.'),
+            observation_end: z.string().optional().describe('Latest available observation date.'),
           })
           .describe('One series belonging to this release.'),
       )
@@ -163,13 +170,21 @@ export const fedreserveGetReleaseTool = tool('fedreserve_get_release', {
           if (matches.length === 1 || exact) {
             releaseId = (exact ?? firstMatch).id;
           } else {
-            const alternatives = matches.slice(0, 10).map((r) => ({ id: r.id, name: r.name }));
+            const truncated = matches.length > MAX_SEARCH_ALTERNATIVES;
+            const alternatives = matches
+              .slice(0, MAX_SEARCH_ALTERNATIVES)
+              .map((r) => ({ id: r.id, name: r.name }));
             const altList = alternatives.map((a) => `- ${a.name} (ID: ${a.id})`).join('\n');
+            const listHeading = truncated
+              ? `Matching releases (showing first ${MAX_SEARCH_ALTERNATIVES} of ${matches.length}; narrow release_search to see others):`
+              : 'Matching releases:';
             throw ctx.fail(
               'ambiguous_release_search',
-              `"${input.release_search}" matched ${matches.length} releases. Use release_id for an exact match.\n\nMatching releases:\n${altList}`,
+              `"${input.release_search}" matched ${matches.length} releases. Use release_id for an exact match.\n\n${listHeading}\n${altList}`,
               {
                 search_alternatives: alternatives,
+                total_matches: matches.length,
+                ...(truncated && { truncated: true }),
               },
             );
           }
@@ -247,6 +262,8 @@ export const fedreserveGetReleaseTool = tool('fedreserve_get_release', {
             frequency: s.frequency ?? '',
             seasonal_adjustment: s.seasonal_adjustment ?? '',
             last_updated: s.last_updated ?? '',
+            ...(s.observation_start && { observation_start: s.observation_start }),
+            ...(s.observation_end && { observation_end: s.observation_end }),
           })),
         };
       },
@@ -286,8 +303,19 @@ export const fedreserveGetReleaseTool = tool('fedreserve_get_release', {
       `**Series** (${result.series.length} of ${result.series_count}, offset ${result.series_offset}):`,
     );
     for (const s of result.series) {
+      const details = [
+        escapeMarkdownInline(s.units),
+        escapeMarkdownInline(s.frequency),
+        escapeMarkdownInline(s.seasonal_adjustment),
+      ];
+      if (s.observation_start || s.observation_end) {
+        details.push(
+          `range ${escapeMarkdownInline(s.observation_start || '?')} → ${escapeMarkdownInline(s.observation_end || '?')}`,
+        );
+      }
+      details.push(`updated ${escapeMarkdownInline(s.last_updated)}`);
       lines.push(
-        `- **${escapeMarkdownInline(s.id)}**: ${escapeMarkdownInline(s.title)} (${escapeMarkdownInline(s.units)}, ${escapeMarkdownInline(s.frequency)}, ${escapeMarkdownInline(s.seasonal_adjustment)}, updated ${escapeMarkdownInline(s.last_updated)})`,
+        `- **${escapeMarkdownInline(s.id)}**: ${escapeMarkdownInline(s.title)} (${details.join(', ')})`,
       );
     }
 

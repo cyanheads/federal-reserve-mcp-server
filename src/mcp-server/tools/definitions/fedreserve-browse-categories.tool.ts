@@ -82,6 +82,11 @@ export const fedreserveBrowseCategoriesTool = tool('fedreserve_browse_categories
               .optional()
               .describe('Seasonal adjustment reported by FRED.'),
             last_updated: z.string().optional().describe('Last update timestamp from FRED.'),
+            observation_start: z
+              .string()
+              .optional()
+              .describe('Earliest available observation date.'),
+            observation_end: z.string().optional().describe('Latest available observation date.'),
           })
           .describe('One series attached directly to the category.'),
       )
@@ -140,6 +145,8 @@ export const fedreserveBrowseCategoriesTool = tool('fedreserve_browse_categories
               frequency: s.frequency ?? '',
               seasonal_adjustment: s.seasonal_adjustment,
               last_updated: s.last_updated,
+              ...(s.observation_start && { observation_start: s.observation_start }),
+              ...(s.observation_end && { observation_end: s.observation_end }),
             })),
           };
         } catch (err) {
@@ -183,6 +190,11 @@ export const fedreserveBrowseCategoriesTool = tool('fedreserve_browse_categories
     for (const s of result.sample_series) {
       const details = [escapeMarkdownInline(s.units), escapeMarkdownInline(s.frequency)];
       if (s.seasonal_adjustment) details.push(escapeMarkdownInline(s.seasonal_adjustment));
+      if (s.observation_start || s.observation_end) {
+        details.push(
+          `range ${escapeMarkdownInline(s.observation_start || '?')} → ${escapeMarkdownInline(s.observation_end || '?')}`,
+        );
+      }
       if (s.last_updated) details.push(`updated ${escapeMarkdownInline(s.last_updated)}`);
       lines.push(
         `- **${escapeMarkdownInline(s.id)}**: ${escapeMarkdownInline(s.title)} (${details.join(', ')})`,

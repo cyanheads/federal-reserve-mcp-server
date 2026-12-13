@@ -34,7 +34,7 @@ const FILTER_VALUES = {
 export const fedreserveSearchSeriesTool = tool('fedreserve_search_series', {
   title: 'Search FRED Series',
   description:
-    'Search FRED series by full-text query across titles, tags, and notes. Returns matching series IDs with titles, units, frequency, and last-updated dates for use in follow-up observation or metadata calls. Supports post-search filtering by frequency, units, or seasonal adjustment status. To find series for a specific release, use fedreserve_get_release instead.',
+    'Search FRED series by full-text query across titles, tags, and notes. Returns matching series IDs with titles, units, frequency, observation ranges, and last-updated dates for use in follow-up observation or metadata calls. Supports post-search filtering by frequency, units, or seasonal adjustment status. To find series for a specific release, use fedreserve_get_release instead.',
   annotations: { readOnlyHint: true, openWorldHint: true },
 
   errors: [
@@ -116,6 +116,11 @@ export const fedreserveSearchSeriesTool = tool('fedreserve_search_series', {
             frequency: z.string().describe('Data frequency.'),
             seasonal_adjustment: z.string().describe('Seasonal adjustment status.'),
             last_updated: z.string().describe('ISO 8601 date of last update.'),
+            observation_start: z
+              .string()
+              .optional()
+              .describe('Earliest available observation date.'),
+            observation_end: z.string().optional().describe('Latest available observation date.'),
             popularity: z.number().optional().describe('Popularity score (0–100) when provided.'),
           })
           .describe('One matching FRED series.'),
@@ -227,6 +232,8 @@ export const fedreserveSearchSeriesTool = tool('fedreserve_search_series', {
         frequency: s.frequency ?? '',
         seasonal_adjustment: s.seasonal_adjustment ?? '',
         last_updated: s.last_updated ?? '',
+        ...(s.observation_start && { observation_start: s.observation_start }),
+        ...(s.observation_end && { observation_end: s.observation_end }),
         ...(typeof s.popularity === 'number' && { popularity: s.popularity }),
       })),
     };
@@ -249,6 +256,11 @@ export const fedreserveSearchSeriesTool = tool('fedreserve_search_series', {
       lines.push(
         `**Units:** ${escapeMarkdownInline(s.units)} | **Frequency:** ${escapeMarkdownInline(s.frequency)} | **Seasonal adj.:** ${escapeMarkdownInline(s.seasonal_adjustment)}`,
       );
+      if (s.observation_start || s.observation_end) {
+        lines.push(
+          `**Range:** ${escapeMarkdownInline(s.observation_start || '?')} → ${escapeMarkdownInline(s.observation_end || '?')}`,
+        );
+      }
       lines.push(
         `**Last updated:** ${escapeMarkdownInline(s.last_updated)}${s.popularity !== undefined ? ` | **Popularity:** ${s.popularity}` : ''}`,
       );

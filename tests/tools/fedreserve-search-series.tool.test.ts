@@ -358,6 +358,93 @@ describe('fedreserveSearchSeriesTool', () => {
     expect(text).toContain('No series found');
   });
 
+  it('preserves optional observation range across both surfaces and omits absent or empty bounds', async () => {
+    mockSearchSeries.mockResolvedValueOnce({
+      count: 5,
+      offset: 0,
+      limit: 20,
+      seriess: [
+        {
+          id: 'DTWEXBGS',
+          title: 'Nominal Broad U.S. Dollar Index',
+          units: 'Index Jan 2006=100',
+          frequency: 'Daily',
+          seasonal_adjustment: 'Not Seasonally Adjusted',
+          observation_start: '2006-01-02',
+          observation_end: '2026-12-04',
+          last_updated: '2026-12-07 15:16:47-06',
+          popularity: 81,
+        },
+        {
+          id: 'STARTONLY',
+          title: 'Start Only Series',
+          units: 'Index',
+          frequency: 'Monthly',
+          seasonal_adjustment: 'Not Seasonally Adjusted',
+          observation_start: '2006-01-01',
+          observation_end: '',
+          last_updated: '2026-12-01',
+        },
+        {
+          id: 'ENDONLY',
+          title: 'End Only Series',
+          units: 'Index',
+          frequency: 'Annual',
+          seasonal_adjustment: 'Not Seasonally Adjusted',
+          observation_start: '',
+          observation_end: '2025-01-01',
+          last_updated: '2026-06-08',
+        },
+        {
+          id: 'NORANGE',
+          title: 'No Range Series',
+          units: 'Index',
+          frequency: 'Annual',
+          seasonal_adjustment: 'Not Seasonally Adjusted',
+          last_updated: '2026-06-08',
+        },
+        {
+          id: 'MARKDOWNRANGE',
+          title: 'Special Range Series',
+          units: 'Index',
+          frequency: 'Daily',
+          seasonal_adjustment: 'Not Seasonally Adjusted',
+          observation_start: '2006*01*01',
+          observation_end: '2026_12_04',
+          last_updated: '2026-12-07',
+        },
+      ],
+    });
+    const result = await runToolContract(fedreserveSearchSeriesTool, {
+      query: 'trade weighted dollar index',
+    });
+    expect(result.isError).toBeFalsy();
+    const parsed = fedreserveSearchSeriesTool.output.parse(result.structuredContent);
+    expect(parsed.series[0]).toMatchObject({
+      id: 'DTWEXBGS',
+      observation_start: '2006-01-02',
+      observation_end: '2026-12-04',
+    });
+    expect(parsed.series[1]?.observation_start).toBe('2006-01-01');
+    expect(parsed.series[1]).not.toHaveProperty('observation_end');
+    expect(parsed.series[2]).not.toHaveProperty('observation_start');
+    expect(parsed.series[2]?.observation_end).toBe('2025-01-01');
+    expect(parsed.series[3]).not.toHaveProperty('observation_start');
+    expect(parsed.series[3]).not.toHaveProperty('observation_end');
+    expect(parsed.series[4]).toMatchObject({
+      observation_start: '2006*01*01',
+      observation_end: '2026_12_04',
+    });
+
+    const text = (result.content[0] as { text: string }).text;
+    expect(text).toContain('**Range:** 2006-01-02 → 2026-12-04');
+    expect(text).toContain('**Range:** 2006-01-01 → ?');
+    expect(text).toContain('**Range:** ? → 2025-01-01');
+    expect(text).not.toContain('? → ?');
+    expect(text).toContain(String.raw`**Range:** 2006\*01\*01 → 2026_12_04`);
+    expect(fedreserveSearchSeriesTool.description).toContain('observation ranges');
+  });
+
   /**
    * The alias rewrite runs inside `parseToolArguments`, so it is only reachable
    * through the contract boundary — a direct `handler()` call skips it.

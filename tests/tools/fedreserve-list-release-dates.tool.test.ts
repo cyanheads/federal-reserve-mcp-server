@@ -97,6 +97,92 @@ describe('fedreserve_list_release_dates', () => {
     expect(listReleaseDates).not.toHaveBeenCalled();
   });
 
+  it('accepts valid leap dates', async () => {
+    const release = { date: '2024-02-29', release_id: 200, release_name: 'CBOE Market Statistics' };
+    listReleaseDates.mockResolvedValueOnce({
+      count: 41,
+      limit: 1,
+      offset: 0,
+      release_dates: [release],
+    });
+    const result = await run({ start_date: '2024-02-29', end_date: '2024-02-29', limit: 1 });
+    expect(result.isError).toBeFalsy();
+    expect(listReleaseDates).toHaveBeenCalledWith(
+      { start_date: '2024-02-29', end_date: '2024-02-29', limit: 1, offset: 0 },
+      expect.anything(),
+    );
+    expect(result.structuredContent).toMatchObject({ dates: [release], totalCount: 41, offset: 0 });
+  });
+
+  it.each([
+    {
+      label: 'both blank',
+      input: { start_date: '', end_date: '' },
+      expected: ['2026-11-28', '2026-12-05'],
+    },
+    {
+      label: 'blank start_date only',
+      input: { start_date: '', end_date: '2026-12-02' },
+      expected: ['2026-11-28', '2026-12-02'],
+    },
+    {
+      label: 'blank end_date only',
+      input: { start_date: '2026-11-30', end_date: '' },
+      expected: ['2026-11-30', '2026-12-07'],
+    },
+  ])('treats exact empty string date as unset ($label)', async ({ input, expected }) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-11-28T00:01Z'));
+    try {
+      listReleaseDates.mockResolvedValueOnce({ count: 0, limit: 50, offset: 0, release_dates: [] });
+      const result = await run(input);
+      expect(result.isError).toBeFalsy();
+      expect(listReleaseDates).toHaveBeenCalledWith(
+        { start_date: expected[0], end_date: expected[1], limit: 50, offset: 0 },
+        expect.anything(),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([{ start_date: '9999-12-30' }, { start_date: '9999-12-30', end_date: '' }])(
+    'fails with invalid_date_window when default end date overflows YYYY-MM-DD: %j',
+    async (input) => {
+      const result = await run(input);
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason: 'invalid_date_window' } },
+      });
+      expect(listReleaseDates).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    { field: 'start_date', value: '   ' },
+    { field: 'end_date', value: '   ' },
+    { field: 'start_date', value: 'not-a-date' },
+    { field: 'end_date', value: 'not-a-date' },
+    { field: 'start_date', value: '2024-02-30' },
+    { field: 'end_date', value: '2023-02-29' },
+  ])(
+    'rejects invalid $field ($value) with calendar-date message before calling FRED',
+    async ({ field, value }) => {
+      const result = await run({ [field]: value });
+      const expected = `Must be a valid calendar date in YYYY-MM-DD format; received ${value}.`;
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: -32602,
+          message: expect.stringContaining(expected),
+          data: { reason: 'invalid_arguments' },
+        },
+      });
+      expect(JSON.stringify(result.content)).toContain(expected);
+      expect(listReleaseDates).not.toHaveBeenCalled();
+    },
+  );
+
   it.each([{ start_date: '2026-02-30' }, { limit: 1001 }, { offset: -1 }])(
     'rejects invalid input %j',
     async (input) => {

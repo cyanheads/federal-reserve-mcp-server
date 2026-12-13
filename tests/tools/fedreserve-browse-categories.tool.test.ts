@@ -273,6 +273,86 @@ describe('fedreserveBrowseCategoriesTool', () => {
     expect(text).toContain('32991');
   });
 
+  it('returns optional observation range on category series and omits absent or empty bounds', async () => {
+    mockGetCategory.mockResolvedValueOnce({
+      categories: [{ id: 125, name: 'Trade Balance', parent_id: 13 }],
+    });
+    mockGetCategoryChildren.mockResolvedValueOnce({ categories: [] });
+    mockGetCategorySeries.mockResolvedValueOnce({
+      count: 5,
+      seriess: [
+        {
+          id: 'BOPGSTB',
+          title: 'Trade Balance: Goods and Services, Balance of Payments Basis',
+          units: 'Millions of Dollars',
+          frequency: 'Monthly',
+          seasonal_adjustment: 'Seasonally Adjusted',
+          observation_start: '1992-01-01',
+          observation_end: '2026-10-01',
+          last_updated: '2026-12-08 07:53:33-06',
+        },
+        {
+          id: 'STARTONLY',
+          title: 'Start Only',
+          units: 'Millions of Dollars',
+          frequency: 'Monthly',
+          observation_start: '1999-01-01',
+          observation_end: '',
+        },
+        {
+          id: 'ENDONLY',
+          title: 'End Only',
+          units: 'Millions of Dollars',
+          frequency: 'Quarterly',
+          observation_start: '',
+          observation_end: '2026-04-01',
+        },
+        {
+          id: 'NORANGE',
+          title: 'No Range',
+          units: 'Millions of Dollars',
+          frequency: 'Quarterly',
+        },
+        {
+          id: 'MDESC',
+          title: 'Escaped Range',
+          units: 'Millions of Dollars',
+          frequency: 'Monthly',
+          observation_start: '1992*01*01',
+          observation_end: '2026[10]',
+          last_updated: '2026-12-08',
+        },
+      ],
+    });
+
+    const result = await runToolContract(fedreserveBrowseCategoriesTool, { category_id: 125 });
+    expect(result.isError).toBeFalsy();
+    const parsed = fedreserveBrowseCategoriesTool.output.parse(result.structuredContent);
+    expect(parsed.sample_series[0]).toMatchObject({
+      id: 'BOPGSTB',
+      observation_start: '1992-01-01',
+      observation_end: '2026-10-01',
+    });
+    expect(parsed.sample_series[1]?.observation_start).toBe('1999-01-01');
+    expect(parsed.sample_series[1]).not.toHaveProperty('observation_end');
+    expect(parsed.sample_series[2]).not.toHaveProperty('observation_start');
+    expect(parsed.sample_series[2]?.observation_end).toBe('2026-04-01');
+    expect(parsed.sample_series[3]).not.toHaveProperty('observation_start');
+    expect(parsed.sample_series[3]).not.toHaveProperty('observation_end');
+    expect(parsed.sample_series[4]).toMatchObject({
+      observation_start: '1992*01*01',
+      observation_end: '2026[10]',
+    });
+
+    const text = (result.content[0] as { text: string }).text;
+    expect(text).toContain('range 1992-01-01 → 2026-10-01, updated 2026-12-08 07:53:33-06)');
+    expect(text).toContain('Start Only (Millions of Dollars, Monthly, range 1999-01-01 → ?)');
+    expect(text).toContain('End Only (Millions of Dollars, Quarterly, range ? → 2026-04-01)');
+    expect(text).toContain('No Range (Millions of Dollars, Quarterly)');
+    expect(text).not.toContain('? → ?');
+    expect(text).toContain(String.raw`range 1992\*01\*01 → 2026\[10\], updated 2026-12-08)`);
+  });
+
   it('format renders sample series for leaf nodes', () => {
     const output = {
       category: { id: 32992, name: 'Interest Rates' },
