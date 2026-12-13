@@ -2,9 +2,9 @@
 
 **Server:** @cyanheads/federal-reserve-mcp-server
 **Version:** 0.5.0
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.22`
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
 **Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.4.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -40,7 +40,7 @@ This server wraps the [FRED API](https://fred.stlouisfed.org/docs/api/fred/) (Fe
 |:-----|:------------|
 | `fedreserve_search_series` | Full-text search across FRED series titles, units, frequency, and tags |
 | `fedreserve_get_series` | Fetch metadata for up to 50 processed IDs, with optional notes, tags, release mapping and explicit batch deferral |
-| `fedreserve_get_observations` | Fetch paged date+value observations, transform/native-unit labels, and DataCanvas spillover |
+| `fedreserve_get_observations` | Fetch paged date+value observations (including optional ALFRED point-in-time vintages), transform/native-unit labels, and DataCanvas spillover |
 | `fedreserve_browse_categories` | Navigate the FRED category tree |
 | `fedreserve_get_release` | Inspect a release by ID or name search |
 | `fedreserve_list_release_dates` | Page the cross-release calendar within an inclusive date window |
@@ -53,7 +53,7 @@ This server wraps the [FRED API](https://fred.stlouisfed.org/docs/api/fred/) (Fe
 - Rate limit: 120 req/min per key
 - No batch endpoints — parallel requests via `Promise.allSettled`
 - Observations are date+value pairs; values are strings (preserves trailing zeros)
-- ALFRED vintages deferred to v1+
+- Point-in-time and ALFRED vintage history supported via optional `realtime_start` / `realtime_end` on `/series/observations` (min date `1776-07-04`)
 
 **Input aliases.** FRED's own parameter names differ from two tool inputs here, so callers reaching for the upstream spelling are rewritten rather than rejected: `series_id` → `series_ids` on `fedreserve_get_series` and `fedreserve_get_observations`, `search_text` → `query` on `fedreserve_search_series`. Aliases are not advertised — `inputSchema` is identical with or without them. Declare one only where the upstream API or a sibling tool uses that exact spelling; case-style variants (`seriesIds`) are rewritten by the framework with nothing declared.
 
@@ -152,11 +152,11 @@ export function getServerConfig(): z.infer<typeof ServerConfigSchema> {
 }
 ```
 
-`parseEnvConfig` maps Zod schema paths → env var names so errors name the variable (`FRED_API_KEY`) not the path (`apiKey`). Throws `ConfigurationError`, which the framework prints as a clean startup banner.
+`parseEnvConfig` maps Zod schema paths → env var names so errors name the variable (`FRED_API_KEY`) not the path (`apiKey`). Throws `ConfigurationError`, which the framework prints as a clean startup banner when the call runs in `setup()`; a call at import, such as a module-scope `disabledTool()` gate, exits on the raw stack instead.
 
 An empty string and a whole-value unsubstituted `${…}` placeholder read as unset on both config paths — an optional field stays `undefined`, a defaulted field takes its default, and a required field fails as missing. Don't add a per-server `z.preprocess` guard for either case.
 
-For env booleans use `z.stringbool()`, never `z.coerce.boolean()` — `Boolean("false")` is `true`, so a coerced flag can't be disabled through the environment. `z.stringbool()` parses `true/false/1/0/yes/no/on/off` and rejects anything else, so `=false` actually disables.
+For env booleans use `z.stringbool()`, never `z.coerce.boolean()` — `Boolean("false")` is `true`, so a coerced flag can't be disabled through the environment. `z.stringbool()` parses `true/false`, `1/0`, `yes/no`, `on/off`, `y/n`, and `enabled/disabled` (any case) and rejects anything else, so `=false` actually disables.
 
 ### Session posture and shutdown
 
@@ -196,7 +196,7 @@ Handlers receive a unified `ctx` object. Key properties:
 
 Handlers throw — the framework catches, classifies, and formats.
 
-**Recommended: typed error contract.** Declare `errors: [{ reason, code, when, recovery, retryable?, severity?, thrownBy? }]` on `tool()` / `resource()` to receive `ctx.fail(reason, …)` typed against the reason union. TypeScript catches typos, `data.reason` is populated for observability, and the linter enforces conformance. The required `recovery` (≥ 5 words) reaches `data.recovery.hint` and `content[]` automatically when an error carrying that reason has no explicit hint, including service throws. Override with `{ recovery: { hint } }` only for dynamic guidance. Error envelopes also carry `data.requestId`. Mark a service-thrown entry `thrownBy: 'service'` to skip handler-only lint; `severity` (`debug` / `info` / `notice` / `warning`) moves its log record below `error`. Baseline codes (`InternalError`, `ServiceUnavailable`, `Timeout`, `ValidationError`, `SerializationError`, `RequestCancelled`) bubble freely and don't need declaring.
+**Recommended: typed error contract.** Declare `errors: [{ reason, code, when, recovery, retryable?, severity?, thrownBy? }]` on `tool()` / `resource()` to receive `ctx.fail(reason, …)` typed against the reason union. TypeScript catches typos, `data.reason` is populated for observability, and the linter enforces conformance. The required `recovery` (≥ 5 words) reaches `data.recovery.hint` and `content[]` automatically when an error carrying that reason has no explicit hint, including service throws. Override with `{ recovery: { hint } }` only for dynamic guidance. A declared `retryable` reaches the same failures the same way, as `data.retryable`, unless the throw sets its own. Error envelopes also carry `data.requestId`. Mark a service-thrown entry `thrownBy: 'service'` to skip handler-only lint; `severity` (`debug` / `info` / `notice` / `warning`) moves its log record below `error`. Baseline codes (`InternalError`, `ServiceUnavailable`, `Timeout`, `ValidationError`, `SerializationError`, `RequestCancelled`) bubble freely and don't need declaring.
 
 ```ts
 errors: [
@@ -237,12 +237,16 @@ src/
     server-config.ts                    # FRED-specific env vars (Zod schema)
   services/
     fred/
+      fred-error.ts                     # FRED HTTP & domain error classification
       fred-service.ts                   # FredApiService (init/accessor pattern)
       types.ts                          # FRED domain types
     canvas-bridge/
       canvas-bridge.ts                  # DataCanvas adapter (table naming, TTL, provenance)
   mcp-server/
-    tools/definitions/
+    tools/
+      optional-iso-date.ts                    # Shared optional YYYY-MM-DD calendar-date input schema
+      prepare-series-batch.ts                 # Series ID normalization and batch deferral
+      definitions/
       fedreserve-search-series.tool.ts        # fedreserve_search_series
       fedreserve-get-series.tool.ts           # fedreserve_get_series
       fedreserve-get-observations.tool.ts     # fedreserve_get_observations
@@ -283,7 +287,7 @@ Available skills:
 | `add-app-tool` | Scaffold an MCP App tool + paired UI resource |
 | `add-resource` | Scaffold a new resource definition |
 | `add-prompt` | Scaffold a new prompt definition |
-| `add-skill` | Author and verify a skill for agents that use the server |
+| `add-skill` | Author a skill the server publishes in root `skills/` for the agents that use it — when one earns its place, structure, validation, delivery |
 | `add-service` | Scaffold a new service integration |
 | `add-test` | Scaffold test file for a tool, resource, or service |
 | `field-test` | Exercise tools/resources/prompts with real inputs, verify behavior, report issues |
@@ -329,7 +333,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run tree` | Generate directory structure doc |
 | `bun run format` | Auto-fix formatting (safe fixes only) |
 | `bun run format:unsafe` | Also apply Biome's unsafe autofixes — review the diff |
-| `bun run test` | Run tests |
+| `bun run test` | Run tests (Vitest — use `bun run test`, not `bun test`) |
 | `bun run lint:mcp` | Validate MCP definitions against spec |
 | `bun run start:stdio` | Production mode (stdio) |
 | `bun run start:http` | Production mode (HTTP) |
@@ -339,7 +343,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run audit:fix` | `bun audit fix` — upgrade vulnerable packages to the lowest safe version within existing ranges (`--dry-run` previews, `--latest` rewrites ranges). First response when `devcheck` flags a transitive advisory; then `bun update <name>`, then `bun dedupe` |
 | `bun run audit:refresh` | Delete `bun.lock` and reinstall. Last resort after `audit:fix`, `bun update <name>`, and `bun dedupe` — re-resolves every ranged dep (the framework pin included) and rewrites the lockfile as `lockfileVersion: 2` |
 | `bun run bundle` | Build, pack, and clean a `.mcpb` for one-click Claude Desktop install |
-| `bun run lint:packaging` | Verify env var alignment, plugin manifests, MCPB contents and ignore rules, and the published skill tree |
+| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
 
 **CI is one file.** `.github/workflows/codeql.yml` is the only GitHub Actions workflow: CodeQL is GitHub-owned end to end, and the file runs only while the repo's CodeQL *default setup* is turned off. Verification — `devcheck`, tests, the release gates — runs locally; don't add a workflow that re-runs it.
 
@@ -347,7 +351,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 
 ## Bundling
 
-`bun run bundle` creates the Claude Desktop MCPB extension. `mcpb pack` reads root-anchored exclusions from `.mcpbignore`; root `skills/` ships. `scripts/clean-mcpb.ts` removes development dependencies, dependency-root agent docs, build-only files, node-gyp intermediates, and platform-specific DuckDB bindings. Nested runtime modules such as the MCP SDK's `dist/ext/skills/` stay in the bundle.
+`bun run bundle` creates the Claude Desktop MCPB extension. `mcpb pack` reads root-anchored exclusions from `.mcpbignore`; root `skills/` ships. `scripts/clean-mcpb.ts` removes development dependencies, dependency-root agent docs, build-only files, node-gyp intermediates, platform-specific DuckDB bindings, and dependency test suites. Nested runtime modules such as the MCP SDK's `dist/ext/skills/` stay in the bundle.
 
 `src/index.ts` defaults `CANVAS_PROVIDER_TYPE` to `duckdb` after loading `.env`. The MCPB manifest pins `CANVAS_PROVIDER_TYPE=none` because the bundle omits native DuckDB bindings. Its dataframe tools report `canvas_unavailable` and `fedreserve_get_observations` returns inline pages. Keep the bundle's provider fixed because enabling DuckDB there fails on the first staging call.
 
@@ -403,7 +407,7 @@ import { getFredApiService } from '@/services/fred/fred-service.js';
 
 ## Checklist
 
-- [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.transform()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`)
+- [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`; no `.transform()` in `output`, though one in `input` lists as its input type)
 - [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When regex/length constraints matter, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
 - [ ] JSDoc `@fileoverview` + `@module` on every file
 - [ ] `ctx.log` for logging, `ctx.state` for storage
@@ -417,7 +421,10 @@ import { getFredApiService } from '@/services/fred/fred-service.js';
 - [ ] `fedreserve_get_observations` DataCanvas spillover: multi-series or >500 rows spill to canvas; single short-range returns inline; degrades gracefully when canvas unavailable
 - [ ] Imported directly in `src/index.ts`; configuration-dependent factories run in `setup()` before registration
 - [ ] Tests use `createMockContext()` from `@cyanheads/mcp-ts-core/testing`
+- [ ] `plugin.json` + `mcp.json` (Agent Plugins 1.0.0 — read by Codex, GitHub Copilot, VS Code, Kiro) populated — `plugin.json` `name` = the unscoped repo name (lowercase `a-z`, `0-9`, `-`, `.` only); `version`, `description`, `author`, `homepage`, `repository`, `license`, `keywords` from `package.json`; no other top-level field, `extensions` included. `mcp.json` holds one `"type": "stdio"` entry keyed by the unscoped name, `npx -y <full package name>`, and the same fixed `env` as `.codex-plugin/mcp.json`. Neither file carries a user-supplied variable (no `""`, no `${…}` besides `${PLUGIN_ROOT}`/`${PLUGIN_DATA}`): keys reach Codex through `.codex-plugin/mcp.json` `env_vars`, which works only while `.codex-plugin/plugin.json` keeps `"mcpServers": "./.codex-plugin/mcp.json"`
 - [ ] `.codex-plugin/plugin.json` populated — `name`, `version`, `description`, `repository`, `license` from `package.json`; `interface.displayName` = the unscoped repo name (never the npm scope — `lint:packaging` enforces this); `interface.shortDescription` from `package.json` description
 - [ ] `.codex-plugin/mcp.json` updated — server name key is the unscoped repo name; every user-supplied variable is listed in `env_vars` so Codex forwards it from the user's environment. Never write `"KEY": ""` into `env`
 - [ ] `.claude-plugin/plugin.json` populated — `name`, `version`, `description`, `author`, `repository`, `license`, `keywords` from `package.json`; inline `mcpServers` entry keyed by the unscoped repo name. Every user-supplied variable is declared under `userConfig` (`type`, `title`, `description`; `sensitive: true` for keys and tokens; `required: true` or `default: ""`) and referenced from `env` as `"KEY": "${user_config.<option>}"` — mirror the `user_config` block in `manifest.json`. Never write `"KEY": ""` into `env`
+- [ ] Any new root dev path has a root-anchored line in `.mcpbignore`; `bun run bundle` and `lint:packaging` pass
+- [ ] Published `skills/` tree passes `lint:packaging` and `field-test` verification against live tool behavior
 - [ ] `bun run devcheck` passes

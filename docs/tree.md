@@ -1,6 +1,6 @@
 # federal-reserve-mcp-server - Directory Structure
 
-Generated on: 2026-11-20 22:40:59
+Generated on: 2026-12-13 20:50:37
 
 ```text
 federal-reserve-mcp-server/
@@ -163,6 +163,7 @@ federal-reserve-mcp-server/
 │   │       │   ├── fedreserve-get-series.tool.ts
 │   │       │   ├── fedreserve-list-release-dates.tool.ts
 │   │       │   └── fedreserve-search-series.tool.ts
+│   │       ├── optional-iso-date.ts
 │   │       └── prepare-series-batch.ts
 │   ├── services/
 │   │   ├── canvas-bridge/
@@ -216,6 +217,7 @@ federal-reserve-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 
