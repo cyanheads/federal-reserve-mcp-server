@@ -14,6 +14,7 @@ const mockGetRelease = vi.fn();
 const mockGetAllReleases = vi.fn();
 const mockGetReleaseSeries = vi.fn();
 const mockGetReleaseDates = vi.fn();
+const mockGetReleaseSources = vi.fn();
 
 vi.mock('@/services/fred/fred-service.js', () => ({
   getFredApiService: () => ({
@@ -21,6 +22,7 @@ vi.mock('@/services/fred/fred-service.js', () => ({
     getAllReleases: mockGetAllReleases,
     getReleaseSeries: mockGetReleaseSeries,
     getReleaseDates: mockGetReleaseDates,
+    getReleaseSources: mockGetReleaseSources,
   }),
 }));
 
@@ -56,6 +58,22 @@ describe('fedreserveGetReleaseTool', () => {
     mockGetAllReleases.mockReset();
     mockGetReleaseSeries.mockReset();
     mockGetReleaseDates.mockReset();
+    mockGetReleaseSources.mockReset().mockResolvedValue([]);
+  });
+
+  it('keeps literal punctuation and prefers an exact match to a substring', async () => {
+    const release = { id: 18, name: 'H.15' };
+    mockGetAllReleases.mockResolvedValue({ releases: [{ id: 1, name: 'H.15 extended' }, release] });
+    mockGetRelease.mockResolvedValueOnce({ releases: [release] });
+    mockGetReleaseSeries.mockResolvedValueOnce(RAW_SERIES_RESP);
+    mockGetReleaseDates.mockResolvedValueOnce({ release_dates: [] });
+    const found = await runToolContract(fedreserveGetReleaseTool, { release_search: 'h.15' });
+    expect(found.structuredContent).toMatchObject({ release });
+    expect(mockGetRelease).toHaveBeenCalledWith(18, expect.anything());
+    const missed = await runToolContract(fedreserveGetReleaseTool, { release_search: 'H15' });
+    expect(missed.structuredContent).toMatchObject({
+      error: { data: { reason: 'release_not_found' } },
+    });
   });
 
   it('fetches a release by numeric ID', async () => {
@@ -73,6 +91,132 @@ describe('fedreserveGetReleaseTool', () => {
     expect(result.series).toHaveLength(1);
     expect(result.series[0]?.id).toBe('UNRATE');
     expect(result.scheduled_dates).toContain(FUTURE_DATE);
+  });
+
+  it.each([
+    ["Moody's Daily", 'Móody’s  DAILY'],
+    ['Non-Financial', 'Non–Financial'],
+    ['Monetary Base  (data)', 'Monetary\nBase (data)'],
+    ['"Retail"', ' “Retail” '],
+  ])('folds both sides of an exact search for %s', async (name, release_search) => {
+    const release = { id: 427, name };
+    mockGetAllReleases.mockResolvedValueOnce({
+      releases: [{ id: 2, name: `${name} range` }, release],
+    });
+    mockGetRelease.mockResolvedValueOnce({ releases: [release] });
+    mockGetReleaseSeries.mockResolvedValueOnce(RAW_SERIES_RESP);
+    mockGetReleaseDates.mockResolvedValueOnce({ release_dates: [] });
+    const result = await runToolContract(fedreserveGetReleaseTool, { release_search });
+    expect(result.structuredContent).toMatchObject({ release });
+    expect(mockGetRelease).toHaveBeenCalledWith(427, expect.anything());
+    expect(JSON.stringify(result.content)).toContain('427');
+  });
+
+  it('retains original alternatives when two names fold to the same exact match', async () => {
+    const releases = [
+      { id: 1, name: 'Credit-Survey' },
+      { id: 2, name: 'Crédit–Survey' },
+    ];
+    mockGetAllReleases.mockResolvedValueOnce({ releases });
+    const result = await runToolContract(fedreserveGetReleaseTool, {
+      release_search: 'Credit—Survey',
+    });
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'ambiguous_release_search',
+          search_alternatives: releases,
+          total_matches: 2,
+        },
+      },
+    });
+    for (const r of releases) expect(JSON.stringify(result.content)).toContain(r.name);
+  });
+
+  it('rejects combining marks alone before searching', async () => {
+    const result = await runToolContract(fedreserveGetReleaseTool, { release_search: ' \u0301 ' });
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'missing_input' } },
+    });
+    expect(JSON.stringify(result.content)).toContain('Recovery:');
+    expect(mockGetAllReleases).not.toHaveBeenCalled();
+  });
+
+  it.each([{ release_id: 101 }, { release_search: 'federal open' }])(
+    'adds meeting guidance and a missing dates notice for %j',
+    async (input) => {
+      const release = { id: 101, name: 'Federal Open Market Committee' };
+      mockGetAllReleases.mockResolvedValueOnce({ releases: [release] });
+      mockGetRelease.mockResolvedValueOnce({ releases: [release] });
+      mockGetReleaseSeries.mockResolvedValueOnce(RAW_SERIES_RESP);
+      mockGetReleaseDates.mockResolvedValueOnce({ release_dates: [{ date: '1990-01-01' }] });
+      const result = await runToolContract(fedreserveGetReleaseTool, input);
+      for (const phrase of ['fedreserve_get_fomc', 'may not have posted']) {
+        expect(result.structuredContent).toMatchObject({ notice: expect.stringContaining(phrase) });
+        expect(JSON.stringify(result.content)).toContain(phrase);
+      }
+      expect(result.structuredContent).toMatchObject({
+        release: { sources: [] },
+        scheduled_dates: [],
+      });
+      expect(JSON.stringify(result.content)).toContain('Sources:** None listed');
+    },
+  );
+
+  it('renders linked and unlinked sources despite a failed schedule', async () => {
+    const sources = [{ name: 'Board', link: 'https://example.org/' }, { name: 'Other *source*' }];
+    mockGetRelease.mockResolvedValueOnce({ releases: [RAW_RELEASE] });
+    mockGetReleaseSeries.mockResolvedValueOnce(RAW_SERIES_RESP);
+    mockGetReleaseDates.mockRejectedValueOnce(new McpError(JsonRpcErrorCode.Timeout, 'timeout'));
+    mockGetReleaseSources.mockResolvedValueOnce(sources);
+    const result = await runToolContract(fedreserveGetReleaseTool, { release_id: 49 });
+    expect(result.structuredContent).toMatchObject({
+      release: { sources },
+      scheduled_dates_unavailable: true,
+    });
+    expect(result.structuredContent).not.toHaveProperty('notice');
+    expect(result.content[0]).toMatchObject({
+      text: expect.stringContaining('[Board](<https://example.org/>)'),
+    });
+    expect(result.content[0]).toMatchObject({
+      text: expect.stringContaining(String.raw`Other \*source\*`),
+    });
+  });
+
+  it('keeps the FRED schedule and meeting notice if release sources fail', async () => {
+    mockGetRelease.mockResolvedValueOnce({ releases: [{ id: 101, name: 'FOMC' }] });
+    mockGetReleaseSeries.mockResolvedValueOnce(RAW_SERIES_RESP);
+    mockGetReleaseDates.mockResolvedValueOnce({ release_dates: [{ date: FUTURE_DATE }] });
+    mockGetReleaseSources.mockRejectedValueOnce(
+      new McpError(JsonRpcErrorCode.SerializationError, 'bad source'),
+    );
+    const result = await runToolContract(fedreserveGetReleaseTool, { release_id: 101 });
+    expect(result.structuredContent).toMatchObject({
+      release: { sources_unavailable: true },
+      scheduled_dates: [FUTURE_DATE],
+    });
+    expect(result.structuredContent).not.toHaveProperty('release.sources');
+    for (const phrase of ['Sources:** unavailable', FUTURE_DATE, 'fedreserve_get_fomc'])
+      expect(JSON.stringify(result.content)).toContain(phrase);
+    expect(JSON.stringify(result.content)).not.toContain('may not have posted');
+  });
+
+  it('propagates a cancellation during a source request', async () => {
+    const controller = new AbortController();
+    const context = createMockContext({
+      errors: fedreserveGetReleaseTool.errors,
+      signal: controller.signal,
+    });
+    mockGetRelease.mockResolvedValueOnce({ releases: [RAW_RELEASE] });
+    mockGetReleaseSeries.mockResolvedValueOnce(RAW_SERIES_RESP);
+    mockGetReleaseDates.mockResolvedValueOnce({ release_dates: [] });
+    mockGetReleaseSources.mockImplementationOnce(async () => {
+      controller.abort();
+      throw new McpError(JsonRpcErrorCode.ServiceUnavailable, 'offline');
+    });
+    await expect(
+      fedreserveGetReleaseTool.handler({ release_id: 49 }, context),
+    ).rejects.toMatchObject({ name: 'AbortError' });
   });
 
   it.each([

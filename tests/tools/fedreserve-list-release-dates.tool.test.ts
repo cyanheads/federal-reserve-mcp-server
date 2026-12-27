@@ -3,6 +3,7 @@
  * @module tests/tools/fedreserve-list-release-dates.tool.test
  */
 
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fedreserveListReleaseDatesTool } from '@/mcp-server/tools/definitions/fedreserve-list-release-dates.tool.js';
@@ -17,6 +18,206 @@ const run = (input: Record<string, unknown>) =>
 
 describe('fedreserve_list_release_dates', () => {
   beforeEach(() => listReleaseDates.mockReset());
+
+  const stamp = '2026-12-10 08:06:06-06';
+  const row = { release_id: 10, release_name: 'CPI', date: '2024-02-28' };
+  const grouped = { group_by: 'release', start_date: '2024-01-01', end_date: '2024-12-31' };
+  const page = {
+    count: 1002,
+    offset: 0,
+    limit: 1000,
+    release_dates: [
+      { ...row, release_last_updated: stamp },
+      ...Array.from({ length: 999 }, (_, i) => ({
+        ...row,
+        release_id: 11 + i,
+        release_name: i === 0 ? 'ABC' : `Feed ${i}`,
+      })),
+    ],
+  };
+  const last = {
+    count: 1002,
+    offset: 1000,
+    limit: 1000,
+    release_dates: [
+      { ...row, date: '2024-02-29' },
+      { ...row, date: '2024-03-02' },
+    ],
+  };
+
+  it('groups before slicing, sorts ties by name and renders only consecutive dates as a range', async () => {
+    for (const offset of [0, 1, 999, 1000]) {
+      listReleaseDates.mockResolvedValueOnce(page).mockResolvedValueOnce(last);
+      const result = await run({ ...grouped, offset, limit: 1 });
+      expect(result.structuredContent).toMatchObject({ totalCount: 1000, offset });
+      expect(result.structuredContent).not.toHaveProperty('dates');
+      const text = JSON.stringify(result.content);
+      expect(text).toContain('1000 total');
+      expect(text).toContain(`offset ${offset}`);
+      expect(listReleaseDates).toHaveBeenLastCalledWith(
+        { start_date: grouped.start_date, end_date: grouped.end_date, offset: 1000, limit: 1000 },
+        expect.anything(),
+      );
+      if (offset === 1) {
+        expect(result.structuredContent).toMatchObject({
+          releases: [
+            {
+              release_id: 10,
+              release_name: 'CPI',
+              dates: ['2024-02-28', '2024-02-29', '2024-03-02'],
+              last_updated: stamp,
+            },
+          ],
+        });
+        expect(text).toContain('2024-02-28 to 2024-02-29, 2024-03-02');
+        expect(text).toContain(stamp);
+      } else if (offset === 1000) {
+        expect(result.structuredContent).toMatchObject({
+          releases: [],
+          notice: expect.stringContaining('past the end'),
+        });
+      } else {
+        expect(result.structuredContent).toMatchObject({
+          releases: [{ release_name: offset === 0 ? 'ABC' : 'Feed 998' }],
+        });
+        expect(result.structuredContent).not.toHaveProperty('releases.0.last_updated');
+      }
+    }
+  });
+
+  it.each([{ offset: 999 }, { count: 1001 }, { release_dates: [] }, { release_dates: [row] }])(
+    'rejects incomplete grouping on a later page %j',
+    async (change) => {
+      listReleaseDates.mockResolvedValueOnce(page).mockResolvedValueOnce({ ...last, ...change });
+      const result = await run(grouped);
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason: 'incomplete_calendar' } },
+      });
+      expect(result.structuredContent).not.toHaveProperty('totalCount');
+      expect(JSON.stringify(result.content)).toContain('Recovery:');
+    },
+  );
+
+  it('rejects grouped windows over 366 inclusive days', async () => {
+    const result = await run({ ...grouped, end_date: '2025-01-01' });
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'invalid_date_window' } },
+    });
+    expect(JSON.stringify(result.content)).toContain('366');
+    expect(listReleaseDates).not.toHaveBeenCalled();
+  });
+
+  it('rejects a repeated release date even when the page lengths match', async () => {
+    listReleaseDates
+      .mockResolvedValueOnce(page)
+      .mockResolvedValueOnce({ ...last, release_dates: [row, { ...row, date: '2024-03-03' }] });
+    expect((await run(grouped)).structuredContent).toMatchObject({
+      error: { data: { reason: 'incomplete_calendar' } },
+    });
+  });
+
+  it('cancels sibling requests after a later page fails and returns no partial count', async () => {
+    const aborted = vi.fn();
+    listReleaseDates
+      .mockResolvedValueOnce({ ...page, count: 2001 })
+      .mockRejectedValueOnce(new McpError(JsonRpcErrorCode.ServiceUnavailable, 'calendar offline'))
+      .mockImplementationOnce(
+        (_, { signal }: { signal: AbortSignal }) =>
+          new Promise((_resolve, reject) => {
+            signal.addEventListener(
+              'abort',
+              () => {
+                aborted();
+                reject(signal.reason);
+              },
+              { once: true },
+            );
+          }),
+      );
+    const result = await run(grouped);
+    expect(result.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.ServiceUnavailable },
+    });
+    expect(result.structuredContent).not.toHaveProperty('totalCount');
+    expect(JSON.stringify(result.content)).toContain('calendar offline');
+    expect(aborted).toHaveBeenCalledOnce();
+  });
+
+  it('shares one deadline across all calendar pages', async () => {
+    vi.useFakeTimers();
+    try {
+      listReleaseDates
+        .mockImplementationOnce(
+          () => new Promise((resolve) => setTimeout(() => resolve(page), 30000)),
+        )
+        .mockImplementationOnce(
+          (_, { signal }: { signal: AbortSignal }) =>
+            new Promise((_resolve, reject) => {
+              signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+            }),
+        );
+      const result = run(grouped);
+      await vi.advanceTimersByTimeAsync(50000);
+      expect(listReleaseDates).toHaveBeenCalledTimes(2);
+      expect((await result).structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.Timeout },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(['date', 'release'])(
+    'combines UTC year guidance with empty and past-end notices in %s mode',
+    async (group_by) => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2026-12-27T00:00Z'));
+      try {
+        const rows = [{ ...row, date: '2026-12-27', release_last_updated: stamp }];
+        for (const [count, offset, phrase] of [
+          [0, 0, 'No scheduled releases'],
+          [1, 1, 'past the end'],
+          [1, 0, stamp],
+        ] as const) {
+          const groupedMode = group_by === 'release';
+          listReleaseDates.mockResolvedValueOnce({
+            count,
+            offset: groupedMode ? 0 : offset,
+            limit: groupedMode ? 1000 : 50,
+            release_dates: count && (groupedMode || !offset) ? rows : [],
+          });
+          const result = await run({ group_by, offset });
+          expect(result.structuredContent).toMatchObject({
+            notice: expect.stringContaining('may not have posted'),
+          });
+          expect(JSON.stringify(result.content)).toContain('may not have posted');
+          expect(JSON.stringify(result.content)).toContain(phrase);
+          if (count && !offset)
+            expect(result.structuredContent).toMatchObject({
+              [groupedMode ? 'releases' : 'dates']: [{ last_updated: stamp }],
+            });
+        }
+        listReleaseDates.mockResolvedValueOnce({
+          count: 1,
+          offset: 0,
+          limit: group_by === 'date' ? 50 : 1000,
+          release_dates: rows,
+        });
+        const result = await run({ group_by, end_date: '2026-12-31' });
+        expect(result.structuredContent).not.toHaveProperty('notice');
+        expect(JSON.stringify(result.content)).not.toContain('may not have posted');
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it('accepts windows longer than a year in default mode and forwards a single page', async () => {
+    listReleaseDates.mockResolvedValueOnce({ count: 0, limit: 50, offset: 0, release_dates: [] });
+    const result = await run({ start_date: '2024-01-01', end_date: '2025-01-01' });
+    expect(result.structuredContent).toMatchObject({ dates: [], totalCount: 0 });
+    expect(listReleaseDates).toHaveBeenCalledTimes(1);
+  });
 
   it('forwards a same-day window and formats a later page with its total', async () => {
     const release = { date: '2026-11-20', release_id: 53, release_name: 'Gross Domestic Product' };

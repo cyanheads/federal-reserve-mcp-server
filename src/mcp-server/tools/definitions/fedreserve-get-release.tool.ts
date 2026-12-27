@@ -14,13 +14,27 @@ import type { FredReleaseResponse } from '@/services/fred/types.js';
 const MAX_SEARCH_ALTERNATIVES = 10;
 
 const ReleaseDatesSchema = z.object({
-  release_dates: z.array(z.object({ date: z.string() })),
+  release_dates: z.array(z.object({ date: z.iso.date() })),
 });
+
+function foldName(value: string): string {
+  // Strip existing marks before decomposition to avoid reordering long runs of marks.
+  return value
+    .replace(/\p{M}+/gu, '')
+    .normalize('NFD')
+    .replace(/\p{M}+/gu, '')
+    .replace(/[‘’‚‛ʼ]/gu, "'")
+    .replace(/[“”„‟]/gu, '"')
+    .replace(/\p{Dash}/gu, '-')
+    .replace(/[\s\u0085]+/gu, ' ')
+    .trim()
+    .toLowerCase();
+}
 
 export const fedreserveGetReleaseTool = tool('fedreserve_get_release', {
   title: 'Get FRED Release',
   description:
-    'Return metadata and associated series for a FRED release (e.g., Employment Situation, Consumer Price Index). Accepts a release_id integer or a release_search text query — release_search performs a substring match across all FRED releases. Prefer release_id when you know the ID. Returns release name, link, scheduled dates when available, and a paginated series list ordered by descending popularity. Provide exactly one of release_id or release_search.',
+    'Look up a FRED release such as Employment Situation or Consumer Price Index. Provide exactly one of release_id or release_search (a substring of the release name). Prefer release_id when you know the ID. Returns release name, link, source organizations and upcoming dates when available, and a paginated series list ordered by descending popularity. For FOMC meetings use fedreserve_get_fomc.',
   annotations: { readOnlyHint: true, openWorldHint: true },
 
   errors: [
@@ -58,7 +72,7 @@ export const fedreserveGetReleaseTool = tool('fedreserve_get_release', {
       .string()
       .optional()
       .describe(
-        'Case-insensitive substring to match against release names. Provide this or release_id — not both.',
+        'Release name substring, ignoring case, accents, curly quotes, dash variants and extra whitespace. Other punctuation is literal. A unique exact name takes priority. Provide this or release_id.',
       ),
     series_limit: z
       .number()
@@ -83,12 +97,27 @@ export const fedreserveGetReleaseTool = tool('fedreserve_get_release', {
         press_release: z.boolean().optional().describe('True when FRED links to a press release.'),
         link: z.string().optional().describe('URL to the release press release when available.'),
         notes: z.string().optional().describe('Release notes when provided.'),
+        sources: z
+          .array(
+            z
+              .object({
+                name: z.string().describe('Source organization credited by FRED.'),
+                link: z.string().optional().describe('Organization URL supplied by FRED.'),
+              })
+              .describe('One source of this release.'),
+          )
+          .optional()
+          .describe('Source organizations, empty if FRED lists none.'),
+        sources_unavailable: z
+          .literal(true)
+          .optional()
+          .describe('True if the source lookup failed.'),
       })
       .describe('Release metadata.'),
     scheduled_dates: z
       .array(z.string())
       .describe(
-        'Nearest five scheduled release dates on or after today (UTC, YYYY-MM-DD), ascending. May be empty when not yet scheduled.',
+        'Nearest five scheduled release dates on or after today (UTC, YYYY-MM-DD), ascending. FRED may not have posted upcoming dates yet.',
       ),
     scheduled_dates_unavailable: z
       .literal(true)
@@ -105,7 +134,9 @@ export const fedreserveGetReleaseTool = tool('fedreserve_get_release', {
             units: z.string().describe('Units of measurement.'),
             frequency: z.string().describe('Data frequency.'),
             seasonal_adjustment: z.string().describe('Seasonal adjustment status.'),
-            last_updated: z.string().describe('ISO 8601 last update date.'),
+            last_updated: z
+              .string()
+              .describe('FRED last update timestamp with a US Central offset.'),
             observation_start: z
               .string()
               .optional()
@@ -118,6 +149,7 @@ export const fedreserveGetReleaseTool = tool('fedreserve_get_release', {
   }),
 
   enrichment: {
+    notice: z.string().optional().describe('Schedule coverage and FOMC meeting guidance.'),
     totalCount: z
       .number()
       .describe('Total series count for this release before pagination was applied.'),
@@ -125,13 +157,14 @@ export const fedreserveGetReleaseTool = tool('fedreserve_get_release', {
 
   async handler(input, ctx) {
     const hasId = input.release_id !== undefined;
-    const hasSearch = (input.release_search?.trim().length ?? 0) > 0;
+    const searchTerm = foldName(input.release_search ?? '');
+    const hasSearch = searchTerm.length > 0;
 
     if (!hasId && !hasSearch) {
       throw ctx.fail('missing_input', 'Provide either release_id or release_search.');
     }
 
-    if (hasId && hasSearch) {
+    if (hasId && input.release_search?.trim()) {
       throw ctx.fail('missing_input', 'Provide release_id or release_search, not both.');
     }
 
@@ -146,12 +179,11 @@ export const fedreserveGetReleaseTool = tool('fedreserve_get_release', {
           releaseId = input.release_id;
           ctx.log.info('fedreserve_get_release by id', { release_id: releaseId });
         } else if (input.release_search !== undefined) {
-          const searchTerm = input.release_search.trim().toLowerCase();
           ctx.log.info('fedreserve_get_release by search', { term: searchTerm });
 
           const allResp = await fred.getAllReleases(fredContext);
           const matches = (allResp.releases ?? []).filter((r) =>
-            r.name.toLowerCase().includes(searchTerm),
+            foldName(r.name).includes(searchTerm),
           );
 
           const firstMatch = matches[0];
@@ -162,13 +194,10 @@ export const fedreserveGetReleaseTool = tool('fedreserve_get_release', {
             );
           }
 
-          const exact =
-            matches.length > 1
-              ? matches.find((r) => r.name.toLowerCase() === searchTerm)
-              : undefined;
+          const exact = matches.filter((r) => foldName(r.name) === searchTerm);
 
-          if (matches.length === 1 || exact) {
-            releaseId = (exact ?? firstMatch).id;
+          if (matches.length === 1 || exact.length === 1) {
+            releaseId = (exact[0] ?? firstMatch).id;
           } else {
             const truncated = matches.length > MAX_SEARCH_ALTERNATIVES;
             const alternatives = matches
@@ -213,25 +242,27 @@ export const fedreserveGetReleaseTool = tool('fedreserve_get_release', {
           throw ctx.fail('release_not_found', `Release ${releaseId} not found on FRED.`);
         }
 
-        const [seriesResp, datesResp] = await Promise.all([
+        function unavailable(err: unknown): undefined {
+          ctx.signal.throwIfAborted();
+          // Keep primary data if only optional requests hit the shared deadline.
+          if (signal.aborted && err === signal.reason) return;
+          if (
+            !(err instanceof McpError) ||
+            (err.code !== JsonRpcErrorCode.ServiceUnavailable &&
+              err.code !== JsonRpcErrorCode.RateLimited &&
+              err.code !== JsonRpcErrorCode.Timeout &&
+              err.code !== JsonRpcErrorCode.NotFound &&
+              err.code !== JsonRpcErrorCode.Unauthorized &&
+              err.code !== JsonRpcErrorCode.Forbidden &&
+              err.code !== JsonRpcErrorCode.SerializationError)
+          ) {
+            throw err;
+          }
+        }
+        const [seriesResp, datesResp, sources] = await Promise.all([
           fred.getReleaseSeries({ release_id: releaseId, limit, offset }, fredContext),
-          fred.getReleaseDates({ release_id: releaseId }, fredContext).catch((err: unknown) => {
-            ctx.signal.throwIfAborted();
-            // If only the schedule is still pending at the deadline, keep the primary data.
-            if (signal.aborted && err === signal.reason) return;
-            if (
-              !(err instanceof McpError) ||
-              (err.code !== JsonRpcErrorCode.ServiceUnavailable &&
-                err.code !== JsonRpcErrorCode.RateLimited &&
-                err.code !== JsonRpcErrorCode.Timeout &&
-                err.code !== JsonRpcErrorCode.NotFound &&
-                err.code !== JsonRpcErrorCode.Unauthorized &&
-                err.code !== JsonRpcErrorCode.Forbidden &&
-                err.code !== JsonRpcErrorCode.SerializationError)
-            ) {
-              throw err;
-            }
-          }),
+          fred.getReleaseDates({ release_id: releaseId }, fredContext).catch(unavailable),
+          fred.getReleaseSources(releaseId, fredContext).catch(unavailable),
         ]);
         ctx.signal.throwIfAborted();
         ctx.enrich.total(seriesResp.count ?? 0);
@@ -241,10 +272,21 @@ export const fedreserveGetReleaseTool = tool('fedreserve_get_release', {
           .map((d) => d.date)
           .filter((d) => d >= new Date().toISOString().slice(0, 10));
 
+        const notices: string[] = [];
+        if (schedule.success && !scheduledDates.length)
+          notices.push(
+            'FRED may not have posted upcoming dates yet, especially for next year. A missing date does not rule out a scheduled release.',
+          );
+        if (releaseId === 101)
+          notices.push(
+            'Release 101 lists FRED release dates. Use fedreserve_get_fomc for FOMC meeting dates.',
+          );
+        if (notices.length) ctx.enrich.notice(notices.join(' '));
         return {
           release: {
             id: release.id,
             name: release.name,
+            ...(sources ? { sources } : { sources_unavailable: true as const }),
             ...(typeof release.press_release === 'boolean' && {
               press_release: release.press_release,
             }),
@@ -287,6 +329,14 @@ export const fedreserveGetReleaseTool = tool('fedreserve_get_release', {
     }
     if (r.link) lines.push(`Link: ${markdownLink(r.link, r.link)}`);
     if (r.notes) lines.push(`> ${escapeMarkdownInline(r.notes)}`);
+    if (r.sources_unavailable) lines.push('**Sources:** unavailable (request failed)');
+    if (r.sources) {
+      lines.push(r.sources.length ? '**Sources:**' : '**Sources:** None listed');
+      for (const source of r.sources)
+        lines.push(
+          `- ${source.link ? markdownLink(source.name, source.link) : escapeMarkdownInline(source.name)}`,
+        );
+    }
     lines.push('');
 
     if (result.scheduled_dates.length > 0) {
