@@ -14,7 +14,7 @@ const deferredSeries = createCounter(
 /** Normalize IDs before applying a tool's workload limit; rejects empty or oversized input. */
 export function prepareSeriesBatch(
   input: string | string[],
-  processingLimit: 10 | 50,
+  processingLimit: 10 | 25 | 50,
   clampLimits: boolean,
   ctx: HandlerContext<'invalid_series_ids'>,
 ): { ids: string[]; deferredIds: string[] } {
@@ -22,7 +22,8 @@ export function prepareSeriesBatch(
     .flatMap((value) => value.split(','))
     .map((value) => value.trim().toUpperCase())
     .filter((value) => value.length > 0);
-  const acceptedLimit = clampLimits ? 100 : processingLimit;
+  // Optional series lookups reduce the work per call, never the number of IDs accepted.
+  const acceptedLimit = clampLimits ? 100 : processingLimit === 10 ? 10 : 50;
   if (supplied.length === 0 || supplied.length > acceptedLimit) {
     throw ctx.fail(
       'invalid_series_ids',

@@ -26,7 +26,7 @@ describe('fedreserveDataframeDropToolDef', () => {
   });
 
   it('drops an existing dataframe and returns dropped: true', async () => {
-    mockDrop.mockResolvedValueOnce(true);
+    mockDrop.mockResolvedValueOnce('df_ABC12_DEF34');
 
     const input = fedreserveDataframeDropToolDef.input.parse({ name: 'df_ABC12_DEF34' });
     const result = await fedreserveDataframeDropToolDef.handler(input, ctx);

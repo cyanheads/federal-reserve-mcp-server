@@ -8,10 +8,16 @@
  */
 
 import { type Context, z } from '@cyanheads/mcp-ts-core';
-import { serializationError, serviceUnavailable, timeout } from '@cyanheads/mcp-ts-core/errors';
-import { withRetry } from '@cyanheads/mcp-ts-core/utils';
+import {
+  JsonRpcErrorCode,
+  McpError,
+  serializationError,
+  serviceUnavailable,
+  timeout,
+} from '@cyanheads/mcp-ts-core/errors';
+import { createPacer, defaultIsTransient, withRetry } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
-import { fredHttpError } from './fred-error.js';
+import { fredHttpError, upstreamBlocked } from './fred-error.js';
 import type {
   FredCategoryResponse,
   FredCategorySeriesResponse,
@@ -76,9 +82,22 @@ export interface GetCategorySeriesParams {
 const FRED_TIMEOUT_MS = 15_000;
 const FRED_RETRY_DEADLINE_MS = 45_000;
 const FRED_OPTIONAL_TIMEOUT_MS = 2_000;
+const BLOCK_SECONDS = 600;
 
 const SeriesTagsEnvelope = z.object({
   tags: z.array(z.object({ name: z.string().min(1) })),
+});
+const SeriesCategoriesEnvelope = z.object({
+  categories: z.array(
+    z.object({
+      id: z.number().int(),
+      name: z.string().min(1),
+      parent_id: z.number().int().optional(),
+    }),
+  ),
+});
+const ReleaseSourcesEnvelope = z.object({
+  sources: z.array(z.object({ name: z.string().min(1), link: z.string().trim().optional() })),
 });
 const ReleaseCalendarEnvelope = z.object({
   count: z.number().int().nonnegative(),
@@ -89,11 +108,23 @@ const ReleaseCalendarEnvelope = z.object({
       date: z.iso.date(),
       release_id: z.number().int().positive(),
       release_name: z.string().min(1),
+      release_last_updated: z.string().optional(),
     }),
   ),
 });
 
 export class FredApiService {
+  private readonly pacer = createPacer({
+    name: 'fred',
+    limits: [
+      { requests: 40, perMs: 5_000 },
+      { requests: 120, perMs: 60_000 },
+    ],
+    maxConcurrent: 10,
+    maxQueueDepth: 120,
+    cooldown: { baseMs: 1_000, maxMs: BLOCK_SECONDS * 1000 },
+  });
+  private blockedUntilMs = 0;
   private readonly baseUrl: string;
   private readonly apiKey: string;
 
@@ -101,6 +132,21 @@ export class FredApiService {
     const config = getServerConfig();
     this.baseUrl = config.baseUrl;
     this.apiKey = config.apiKey;
+  }
+
+  /** Cancel requests still waiting for a slot when the server shuts down. */
+  dispose(): void {
+    this.pacer.dispose();
+  }
+
+  /** Tables and Maps have endpoint-specific envelopes parsed at their respective boundaries. */
+  readData(
+    endpoint: 'release/tables' | 'geofred/series/group' | 'geofred/series/data',
+    params: Record<string, string>,
+    ctx: Context,
+  ): Promise<unknown> {
+    const query = new URLSearchParams({ ...params, api_key: this.apiKey, file_type: 'json' });
+    return this.get(`/${endpoint}`, query, ctx);
   }
 
   /** Search for series by full-text or series_id query. */
@@ -118,11 +164,17 @@ export class FredApiService {
   }
 
   /** Fetch series metadata. Optional enrichment gets one short attempt. */
-  getSeriesById(series_id: string, ctx: Context, policy?: 'optional'): Promise<FredSeriesResponse> {
+  getSeriesById(
+    series_id: string,
+    ctx: Context,
+    policy?: 'optional',
+    window?: { realtime_start: string; realtime_end: string },
+  ): Promise<FredSeriesResponse> {
     const query = new URLSearchParams({
       api_key: this.apiKey,
       file_type: 'json',
       series_id,
+      ...window,
     });
     return this.get<FredSeriesResponse>(`/series`, query, ctx, policy);
   }
@@ -141,6 +193,30 @@ export class FredApiService {
     );
     if (!result.success) throw serializationError('FRED API returned invalid series tags.');
     return result.data.tags.map(({ name }) => name);
+  }
+
+  /** Resolve the category IDs that can be passed to the category browser. */
+  async getSeriesCategories(series_id: string, ctx: Context) {
+    const query = new URLSearchParams({ api_key: this.apiKey, file_type: 'json', series_id });
+    const result = SeriesCategoriesEnvelope.safeParse(
+      await this.get<unknown>('/series/categories', query, ctx, 'optional'),
+    );
+    if (!result.success) throw serializationError('FRED API returned invalid series categories.');
+    return result.data.categories;
+  }
+
+  /** A release may credit several organizations, including ones without a link. */
+  async getReleaseSources(releaseId: number, ctx: Context) {
+    const query = new URLSearchParams({
+      api_key: this.apiKey,
+      file_type: 'json',
+      release_id: String(releaseId),
+    });
+    const result = ReleaseSourcesEnvelope.safeParse(
+      await this.get<unknown>('/release/sources', query, ctx, 'optional'),
+    );
+    if (!result.success) throw serializationError('FRED API returned invalid release sources.');
+    return result.data.sources.map(({ name, link }) => ({ name, ...(link && { link }) }));
   }
 
   /** Fetch observations for a single series. */
@@ -280,11 +356,51 @@ export class FredApiService {
     ctx: Context,
     policy?: 'optional',
   ): Promise<T> {
-    const url = `${this.baseUrl}${path}?${query.toString()}`;
+    const maps = path.startsWith('/geofred/');
+    const base = maps ? this.baseUrl.replace(/\/fred\/?$/, '') : this.baseUrl;
+    const url = `${base}${path}?${query.toString()}`;
+    const attempt = async (signal: AbortSignal, timeoutMs: number) => {
+      signal.throwIfAborted();
+      const blockedMs = this.blockedUntilMs - Date.now();
+      if (blockedMs > 0) throw upstreamBlocked(Math.ceil(blockedMs / 1000));
+      try {
+        // A 45 s primary may be followed by optional requests. Reserve their 2 s exchange.
+        return await this.pacer.run((s) => this.fetchText(url, s, timeoutMs, maps), {
+          signal,
+          maxWaitMs: 12_000,
+        });
+      } catch (error) {
+        signal.throwIfAborted();
+        // These endpoints receive only an ID already confirmed by FRED's primary lookup.
+        if (
+          (path === '/release/sources' || path === '/series/categories') &&
+          error instanceof McpError &&
+          error.code === JsonRpcErrorCode.ValidationError &&
+          (error.data?.status === 400 || error.data?.status === 422)
+        ) {
+          throw serviceUnavailable('FRED rejected a confirmed ID during enrichment.', undefined, {
+            cause: error,
+          });
+        }
+        const remaining = this.blockedUntilMs - Date.now();
+        if (remaining > 0 && error instanceof McpError && error.data?.reason === 'pacer_shed') {
+          throw upstreamBlocked(Math.ceil(remaining / 1000));
+        }
+        throw error;
+      }
+    };
     const text =
       policy === 'optional'
-        ? await this.fetchText(url, ctx.signal, FRED_OPTIONAL_TIMEOUT_MS)
-        : await withRetry(({ signal }) => this.fetchText(url, signal, FRED_TIMEOUT_MS), {
+        ? await attempt(ctx.signal, FRED_OPTIONAL_TIMEOUT_MS)
+        : await withRetry(({ signal }) => attempt(signal, FRED_TIMEOUT_MS), {
+            isTransient: (error) => {
+              if (
+                error instanceof McpError &&
+                (error.data?.reason === 'upstream_blocked' || (maps && error.data?.status === 500))
+              )
+                return false;
+              return defaultIsTransient(error);
+            },
             operation: `FredApiService.get${path}`,
             context: ctx,
             baseDelayMs: 1500,
@@ -295,7 +411,12 @@ export class FredApiService {
     return this.parseJson<T>(text);
   }
 
-  private async fetchText(url: string, signal: AbortSignal, timeoutMs: number): Promise<string> {
+  private async fetchText(
+    url: string,
+    signal: AbortSignal,
+    timeoutMs: number,
+    maps: boolean,
+  ): Promise<string> {
     signal.throwIfAborted();
     const clock = new AbortController();
     const timer = setTimeout(() => clock.abort(), timeoutMs);
@@ -315,7 +436,11 @@ export class FredApiService {
         throw serviceUnavailable('FRED request failed before the response was fully read.');
       }
       signal.throwIfAborted();
-      throw fredHttpError(response, text, this.apiKey);
+      if (response.status === 403) {
+        this.blockedUntilMs = Date.now() + BLOCK_SECONDS * 1000;
+        throw upstreamBlocked(BLOCK_SECONDS);
+      }
+      throw await fredHttpError(response, text, this.apiKey, maps);
     } finally {
       clearTimeout(timer);
     }

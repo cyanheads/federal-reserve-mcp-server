@@ -22,12 +22,14 @@ import { FredDomainError } from '@/services/fred/fred-error.js';
 const mockGetSeriesById = vi.fn();
 const mockGetSeriesRelease = vi.fn();
 const mockGetSeriesTags = vi.fn();
+const mockGetSeriesCategories = vi.fn();
 
 vi.mock('@/services/fred/fred-service.js', () => ({
   getFredApiService: () => ({
     getSeriesById: mockGetSeriesById,
     getSeriesRelease: mockGetSeriesRelease,
     getSeriesTags: mockGetSeriesTags,
+    getSeriesCategories: mockGetSeriesCategories,
   }),
 }));
 
@@ -51,6 +53,7 @@ describe('fedreserveGetSeriesTool', () => {
     mockGetSeriesById.mockReset();
     mockGetSeriesRelease.mockReset();
     mockGetSeriesTags.mockReset();
+    mockGetSeriesCategories.mockReset();
   });
 
   it('returns metadata for a single series ID string', async () => {
@@ -270,8 +273,11 @@ describe('fedreserveGetSeriesTool', () => {
       include_tags: true,
     });
     expect(result.isError).toBeFalsy();
-    expect(mockGetSeriesById).toHaveBeenCalledTimes(50);
-    expect(mockGetSeriesRelease).toHaveBeenCalledTimes(49);
+    expect(mockGetSeriesById).toHaveBeenCalledTimes(25);
+    expect(mockGetSeriesRelease).toHaveBeenCalledTimes(24);
+    expect(result.structuredContent).toMatchObject({
+      deferred_ids: Array.from({ length: 75 }, (_, i) => `ID${i + 25}`),
+    });
     expect(mockGetSeriesRelease.mock.calls.map(([id]) => id)).not.toContain('ID1');
     expect(mockGetSeriesRelease.mock.calls.map(([id]) => id)).not.toContain('ID50');
     expect(mockGetSeriesTags.mock.calls.map(([id]) => id)).toEqual(
@@ -284,18 +290,90 @@ describe('fedreserveGetSeriesTool', () => {
     expect(JSON.stringify(result.content)).toContain('The series does not exist.');
   });
 
-  it.each([{}, { include_tags: false }])('skips tag requests with %j', async (flags) => {
-    mockGetSeriesById.mockResolvedValueOnce({ seriess: [UNRATE_RAW] });
-    const result = await runToolContract(fedreserveGetSeriesTool, {
-      series_ids: 'UNRATE',
-      ...flags,
+  it.each(['include_categories', 'include_release', 'include_tags'] as const)(
+    'defers after 25 for %s even with strict input limits',
+    async (flag) => {
+      mockGetSeriesById.mockImplementation(async (id: string) => ({
+        seriess: [{ ...UNRATE_RAW, id }],
+      }));
+      mockGetSeriesRelease.mockResolvedValue({ releases: [] });
+      mockGetSeriesTags.mockResolvedValue([]);
+      mockGetSeriesCategories.mockResolvedValue([]);
+      const ids = Array.from({ length: 50 }, (_, i) => `ID${i}`);
+      const response = await runToolContract(buildFedreserveGetSeriesTool(false), {
+        series_ids: ids,
+        [flag]: true,
+      });
+      expect(response.structuredContent).toMatchObject({ deferred_ids: ids.slice(25) });
+      expect(mockGetSeriesById).toHaveBeenCalledTimes(25);
+      expect(mockGetSeriesCategories).toHaveBeenCalledTimes(flag === 'include_categories' ? 25 : 0);
+      expect(JSON.stringify(response.content)).toContain('ID25');
+    },
+  );
+
+  it('preserves a common upstream block across an entire failed batch', async () => {
+    mockGetSeriesById.mockRejectedValue(
+      rateLimited('FRED temporarily blocked requests.', {
+        reason: 'upstream_blocked',
+        retryAfter: 600,
+      }),
+    );
+    const response = await runToolContract(fedreserveGetSeriesTool, { series_ids: 'UNRATE,GDP' });
+    expect(response.structuredContent).toMatchObject({
+      error: { data: { reason: 'upstream_blocked', retryAfter: 600 } },
     });
-    expect(result.isError).toBeFalsy();
-    expect(mockGetSeriesTags).not.toHaveBeenCalled();
-    expect(
-      fedreserveGetSeriesTool.output.parse(result.structuredContent).series[0],
-    ).not.toHaveProperty('tags');
+    expect(JSON.stringify(response.content)).toContain('600');
   });
+
+  it('distinguishes categories, no categories and failed category lookups alongside tags', async () => {
+    mockGetSeriesById.mockImplementation(async (id: string) => ({
+      seriess: [{ ...UNRATE_RAW, id }],
+    }));
+    mockGetSeriesTags.mockResolvedValue(['usa']);
+    const category = { id: 115, name: 'Treasury Constant Maturity', parent_id: 22 };
+    mockGetSeriesCategories
+      .mockResolvedValueOnce([category])
+      .mockResolvedValueOnce([])
+      .mockRejectedValueOnce(timeout('Unavailable.'));
+    const response = await runToolContract(fedreserveGetSeriesTool, {
+      series_ids: 'DGS10,GDP,UNRATE',
+      include_tags: true,
+      include_categories: true,
+    });
+    expect(response.structuredContent).toMatchObject({
+      series: [{ categories: [category] }, { categories: [] }, { id: 'UNRATE', tags: ['usa'] }],
+      notice: expect.stringContaining('UNRATE'),
+    });
+    expect(
+      fedreserveGetSeriesTool.output.parse(response.structuredContent).series[2],
+    ).not.toHaveProperty('categories');
+    const text = JSON.stringify(response.content);
+    for (const field of [
+      '115',
+      '22',
+      category.name,
+      'fedreserve_browse_categories',
+      'Categories unavailable for UNRATE',
+    ])
+      expect(text).toContain(field);
+  });
+
+  it.each([{}, { include_tags: false, include_categories: false }])(
+    'skips tag requests with %j',
+    async (flags) => {
+      mockGetSeriesById.mockResolvedValueOnce({ seriess: [UNRATE_RAW] });
+      const result = await runToolContract(fedreserveGetSeriesTool, {
+        series_ids: 'UNRATE',
+        ...flags,
+      });
+      expect(result.isError).toBeFalsy();
+      expect(mockGetSeriesTags).not.toHaveBeenCalled();
+      expect(mockGetSeriesCategories).not.toHaveBeenCalled();
+      expect(
+        fedreserveGetSeriesTool.output.parse(result.structuredContent).series[0],
+      ).not.toHaveProperty('tags');
+    },
+  );
 
   it('renders exact and empty tag lists while retaining independent lookup failures', async () => {
     mockGetSeriesById.mockImplementation(async (id: string) => ({
@@ -400,13 +478,17 @@ describe('fedreserveGetSeriesTool', () => {
     expect(JSON.stringify(result.content)).toContain('The series does not exist.');
   });
 
-  it.each(['include_release', 'include_tags'] as const)(
+  it.each(['include_release', 'include_tags', 'include_categories'] as const)(
     'propagates cancellation during %s',
     async (flag) => {
       const controller = new AbortController();
       const reason = new DOMException('Caller cancelled', 'AbortError');
       mockGetSeriesById.mockResolvedValue({ seriess: [UNRATE_RAW] });
-      const lookup = flag === 'include_release' ? mockGetSeriesRelease : mockGetSeriesTags;
+      const lookup = {
+        include_release: mockGetSeriesRelease,
+        include_tags: mockGetSeriesTags,
+        include_categories: mockGetSeriesCategories,
+      }[flag];
       lookup.mockImplementation(async () => {
         controller.abort(reason);
         throw reason;
@@ -522,7 +604,13 @@ describe('fedreserveGetSeriesTool', () => {
 
     it('does not advertise the alias on inputSchema', () => {
       const shape = Object.keys(fedreserveGetSeriesTool.input.shape);
-      expect(shape).toEqual(['series_ids', 'include_release', 'include_notes', 'include_tags']);
+      expect(shape).toEqual([
+        'series_ids',
+        'include_categories',
+        'include_release',
+        'include_notes',
+        'include_tags',
+      ]);
     });
 
     it('rejects an undeclared key that is not an alias', async () => {

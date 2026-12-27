@@ -58,6 +58,7 @@ export interface RegisterDataframeOptions {
   maxRows?: number;
   queryParams: Record<string, unknown>;
   rows: Record<string, unknown>[];
+  schema?: ColumnSchema[];
   sourceTool: string;
   truncated?: boolean;
 }
@@ -105,7 +106,7 @@ export class CanvasBridge {
       const instance = await this.canvas.acquireShared(ctx, this.sharedCanvasOptions(ctx));
       await this.sweepExpired(ctx, instance);
       const tableName = this.mintTableName();
-      const schema = deriveAllNullableSchema(options.rows);
+      const schema = options.schema ?? deriveAllNullableSchema(options.rows);
 
       const result = await instance.registerTable(tableName, options.rows, {
         schema,
@@ -161,11 +162,8 @@ export class CanvasBridge {
       create: false,
     });
     if (!instance) return [];
-    await this.sweepExpired(ctx, instance);
-    if (tableName) {
-      const meta = await ctx.state.get<DataframeMeta>(`${META_PREFIX}${tableName}`);
-      return meta ? [meta] : [];
-    }
+    const match = await this.sweepExpired(ctx, instance, tableName);
+    if (tableName !== undefined) return match ? [match] : [];
     const entries: DataframeMeta[] = [];
     for await (const { meta } of this.iterateMeta(ctx)) entries.push(meta);
     return entries.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
@@ -246,37 +244,38 @@ export class CanvasBridge {
 
   /**
    * Idempotent drop. Removes the table from the canvas and the metadata
-   * entry from `ctx.state`. Returns true when found and removed, false when absent.
+   * entry from `ctx.state`. Returns the registered spelling on success.
    */
-  async drop(ctx: Context, tableName: string): Promise<boolean> {
+  async drop(ctx: Context, tableName: string): Promise<string | false> {
     const instance = await this.canvas.acquireShared(ctx, {
       ...this.sharedCanvasOptions(ctx),
       create: false,
     });
     if (!instance) return false;
-    await this.sweepExpired(ctx, instance);
-    const metaKey = `${META_PREFIX}${tableName}`;
-    const hadMeta = (await ctx.state.get(metaKey)) !== null;
-    await ctx.state.delete(metaKey);
-
-    try {
-      const dropped = await instance.drop(tableName);
-      return dropped || hadMeta;
-    } catch (error) {
-      ctx.signal.throwIfAborted();
-      ctx.log.warning('Canvas drop failed', {
-        tableName,
-        error: error instanceof Error ? error.message : String(error),
-      });
-      return hadMeta;
-    }
+    const match = await this.sweepExpired(ctx, instance, tableName);
+    if (!match) return false;
+    ctx.signal.throwIfAborted();
+    const dropped = await instance.drop(match.tableName);
+    await ctx.state.delete(`${META_PREFIX}${match.tableName}`);
+    return dropped ? match.tableName : false;
   }
 
-  /** Sweep expired tables. Best-effort — failure on one table doesn't stop others. */
-  private async sweepExpired(ctx: Context, instance: CanvasInstance): Promise<void> {
+  /** Resolve DuckDB's case-insensitive ASCII identifiers during the required expiry scan. */
+  private async sweepExpired(
+    ctx: Context,
+    instance: CanvasInstance,
+    name?: string,
+  ): Promise<DataframeMeta | undefined> {
+    const trimmed = name?.trim();
+    const keyName =
+      trimmed && /^[a-zA-Z_][a-zA-Z0-9_]{0,62}$/.test(trimmed) ? trimmed.toLowerCase() : undefined;
+    let match: DataframeMeta | undefined;
     const nowIso = new Date().toISOString();
     for await (const { key, meta } of this.iterateMeta(ctx)) {
-      if (meta.expiresAt > nowIso) continue;
+      if (meta.expiresAt > nowIso) {
+        if (keyName && meta.tableName.toLowerCase() === keyName) match = meta;
+        continue;
+      }
 
       ctx.signal.throwIfAborted();
       try {
@@ -294,6 +293,7 @@ export class CanvasBridge {
         expiredAt: meta.expiresAt,
       });
     }
+    return match;
   }
 
   /** Cursor-paged scan of metadata entries. */

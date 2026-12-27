@@ -17,6 +17,8 @@ export interface RawFredSeries {
   observation_end?: string;
   observation_start?: string;
   popularity?: number;
+  realtime_end?: string;
+  realtime_start?: string;
   seasonal_adjustment?: string;
   seasonal_adjustment_short?: string;
   title?: string;

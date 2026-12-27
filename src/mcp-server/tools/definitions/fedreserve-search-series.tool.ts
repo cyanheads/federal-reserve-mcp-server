@@ -53,7 +53,7 @@ export const fedreserveSearchSeriesTool = tool('fedreserve_search_series', {
     {
       reason: 'invalid_tag',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'FRED rejects a name in tag_names because the tag does not exist.',
+      when: 'A nonblank tag list contains only separators, or FRED rejects an unknown tag.',
       recovery:
         'Call fedreserve_get_series with include_tags set to true on a related series, then use the exact tag names from its result.',
       thrownBy: 'service',
@@ -72,6 +72,7 @@ export const fedreserveSearchSeriesTool = tool('fedreserve_search_series', {
       .describe('Post-search filter dimension; requires a nonblank filter_value.'),
     filter_value: z
       .string()
+      .min(1)
       .optional()
       .describe(
         'Nonblank value for filter_variable. Frequency and seasonal adjustment accept FRED labels or short codes case-insensitively (for example M for Monthly, NSA for Not Seasonally Adjusted). Units must match FRED’s spelling and case exactly. Supply both filter fields or neither.',
@@ -80,7 +81,7 @@ export const fedreserveSearchSeriesTool = tool('fedreserve_search_series', {
       .string()
       .optional()
       .describe(
-        'Semicolon-delimited list of FRED tag names. Discover them using fedreserve_get_series with include_tags set to true.',
+        'Separate FRED tag names with semicolons. Names are trimmed and lowercased. Commas stay inside a tag. Discover names using fedreserve_get_series with include_tags set to true.',
       ),
     limit: z.number().int().min(1).max(1000).optional().describe('Max results (default 20).'),
     offset: z
@@ -115,7 +116,9 @@ export const fedreserveSearchSeriesTool = tool('fedreserve_search_series', {
             units: z.string().describe('Units of measurement.'),
             frequency: z.string().describe('Data frequency.'),
             seasonal_adjustment: z.string().describe('Seasonal adjustment status.'),
-            last_updated: z.string().describe('ISO 8601 date of last update.'),
+            last_updated: z
+              .string()
+              .describe('FRED last update timestamp with a US Central offset.'),
             observation_start: z
               .string()
               .optional()
@@ -174,13 +177,22 @@ export const fedreserveSearchSeriesTool = tool('fedreserve_search_series', {
         if (matching) filterValue = matching[1];
       }
     }
+    const tags = input.tag_names?.trim();
+    const tagNames = tags
+      ?.split(';')
+      .map((name) => name.trim().toLowerCase())
+      .filter(Boolean)
+      .join(';');
+    if (tags && !tagNames)
+      throw ctx.fail('invalid_tag', 'Supply at least one FRED tag name between separators.');
+
     const resp = await getFredApiService().searchSeries(
       {
         query: input.query,
         ...(input.search_type && { search_type: input.search_type }),
         ...(filterVariable !== undefined && { filter_variable: filterVariable }),
         ...(filterValue !== undefined && { filter_value: filterValue }),
-        ...(input.tag_names && { tag_names: input.tag_names }),
+        ...(tagNames && { tag_names: tagNames }),
         limit: input.limit ?? DEFAULT_LIMIT,
         ...(input.offset !== undefined && { offset: input.offset }),
       },
@@ -191,7 +203,7 @@ export const fedreserveSearchSeriesTool = tool('fedreserve_search_series', {
     const activeFilters = {
       ...(filterVariable !== undefined &&
         filterValue !== undefined && { [filterVariable]: filterValue }),
-      ...(input.tag_names && { tag_names: input.tag_names }),
+      ...(tagNames && { tag_names: tagNames }),
     };
 
     const series = resp.seriess ?? [];

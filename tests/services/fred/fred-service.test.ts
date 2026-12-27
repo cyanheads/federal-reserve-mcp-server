@@ -233,6 +233,194 @@ describe('FredApiService', () => {
     await expect(service.getSeriesById('BOGUS', ctx)).rejects.toThrow();
   });
 
+  it('sends explicit vintage bounds on the optional metadata request only when requested', async () => {
+    mockFetch.mockResolvedValue(makeOkResponse({ seriess: [] }));
+    await service.getSeriesById('GDPC1', ctx, 'optional', {
+      realtime_start: '1776-07-04',
+      realtime_end: '2015-01-15',
+    });
+    await service.getSeriesById('GDPC1', ctx);
+    const [vintage, current] = mockFetch.mock.calls.map(([url]) => new URL(url).searchParams);
+    expect(vintage?.get('realtime_start')).toBe('1776-07-04');
+    expect(vintage?.get('realtime_end')).toBe('2015-01-15');
+    expect(current?.has('realtime_start')).toBe(false);
+    expect(current?.has('realtime_end')).toBe(false);
+  });
+
+  it.each([2001, 5177])('recognizes the FRED limit diagnostic for %i vintages', async (count) => {
+    const message = `There are ${count} vintage dates in the specified real-time period: 1776-07-04 to 9999-12-31.  This exceeds the maximum number of vintage dates allowed for this file type (2000).`;
+    mockFetch.mockResolvedValueOnce(
+      Response.json(
+        { error_code: 400, error_message: `Bad Request.  ${message}` },
+        { status: 400 },
+      ),
+    );
+    await expect(service.getObservations({ series_id: 'DGS10' }, ctx)).rejects.toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      message,
+      data: {
+        reason: 'too_many_vintages',
+        recovery: { hint: expect.stringContaining('realtime_start') },
+      },
+    });
+  });
+
+  it('shares both start windows across overlapping primary and optional requests', async () => {
+    vi.useFakeTimers();
+    try {
+      mockFetch.mockResolvedValue(makeOkResponse({ seriess: [] }));
+      const wave = () =>
+        Promise.all(
+          Array.from({ length: 40 }, (_, i) =>
+            service.getSeriesById(String(i), ctx, i % 2 ? 'optional' : undefined),
+          ),
+        );
+      const first = Promise.all([wave(), wave(), wave()]);
+      await vi.advanceTimersByTimeAsync(4999);
+      expect(mockFetch).toHaveBeenCalledTimes(40);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(mockFetch).toHaveBeenCalledTimes(80);
+      await vi.advanceTimersByTimeAsync(1);
+      await first;
+      expect(mockFetch).toHaveBeenCalledTimes(120);
+      await expect(service.getSeriesById('GDP', ctx)).rejects.toMatchObject({
+        code: JsonRpcErrorCode.RateLimited,
+        data: { reason: 'pacer_shed', retryAfter: 50 },
+      });
+      await vi.advanceTimersByTimeAsync(50000);
+      await wave();
+      expect(mockFetch).toHaveBeenCalledTimes(160);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('bounds in-flight work and sheds the queue on a 403 even with successes in flight', async () => {
+    vi.useFakeTimers();
+    try {
+      const held = Promise.withResolvers<Response>();
+      const successful = Promise.withResolvers<Response>();
+      mockFetch.mockReturnValueOnce(held.promise).mockReturnValue(successful.promise);
+      const controller = new AbortController();
+      const pending = Promise.allSettled(
+        Array.from({ length: 25 }, (_, i) => service.getSeriesById(String(i), ctx)),
+      );
+      const queued = service.getSeriesById(
+        'DGS10',
+        createMockContext({ signal: controller.signal }),
+      );
+      const aborted = expect(queued).rejects.toMatchObject({ name: 'AbortError' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mockFetch).toHaveBeenCalledTimes(10);
+      controller.abort();
+      await aborted;
+      held.resolve(new Response(null, { status: 403 }));
+      await vi.advanceTimersByTimeAsync(0);
+      successful.resolve(makeOkResponse({ seriess: [] }));
+      const blocked = {
+        code: JsonRpcErrorCode.RateLimited,
+        data: { reason: 'upstream_blocked', retryAfter: 600 },
+      };
+      const results = await pending;
+      expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(9);
+      for (const item of results)
+        if (item.status === 'rejected') expect(item.reason).toMatchObject(blocked);
+      await expect(service.getSeriesRelease('GDP', ctx)).rejects.toMatchObject(blocked);
+      await vi.advanceTimersByTimeAsync(599999);
+      await expect(service.getSeriesById('GDP', ctx)).rejects.toMatchObject({
+        data: { retryAfter: 1 },
+      });
+      expect(mockFetch).toHaveBeenCalledTimes(10);
+      await vi.advanceTimersByTimeAsync(1);
+      await service.getSeriesById('GDP', ctx);
+      expect(mockFetch).toHaveBeenCalledTimes(11);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('routes Maps alongside FRED without retrying a Maps 500', async () => {
+    mockFetch.mockResolvedValueOnce(new Response(null, { status: 500 }));
+    await expect(
+      service.readData('geofred/series/data', { series_id: 'GDP' }, ctx),
+    ).rejects.toMatchObject({ data: { status: 500 } });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(new URL(mockFetch.mock.calls[0]?.[0]).pathname).toBe('/geofred/series/data');
+  });
+
+  it.each(['geofred/series/group', 'geofred/series/data'] as const)(
+    'classifies malformed Maps IDs on %s only',
+    async (endpoint) => {
+      const body = {
+        error_code: 400,
+        error_message:
+          'Bad Request.  Invalid value for variable series_id.  Series IDs should be 25 or less alphanumeric characters.',
+      };
+      mockFetch.mockImplementation(async () => Response.json(body, { status: 400 }));
+      await expect(service.readData(endpoint, { series_id: 'WA!' }, ctx)).rejects.toMatchObject({
+        data: { reason: 'series_not_found' },
+      });
+      await expect(service.getSeriesById('WA!', ctx)).rejects.toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+      });
+    },
+  );
+
+  it('distinguishes omitted optional fields from broken source and category responses', async () => {
+    mockFetch
+      .mockResolvedValueOnce(
+        Response.json({
+          categories: [{ id: 115, name: 'Treasury Constant Maturity', parent_id: 22 }],
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          sources: [
+            { name: 'Board', link: '  ' },
+            { name: 'BEA', link: 'https://www.bea.gov/' },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(Response.json({ categories: [{ name: 'No ID' }] }))
+      .mockResolvedValueOnce(Response.json({}));
+    await expect(service.getSeriesCategories('DGS10', ctx)).resolves.toEqual([
+      { id: 115, name: 'Treasury Constant Maturity', parent_id: 22 },
+    ]);
+    await expect(service.getReleaseSources(53, ctx)).resolves.toEqual([
+      { name: 'Board' },
+      { name: 'BEA', link: 'https://www.bea.gov/' },
+    ]);
+    expect(mockFetch.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([
+      '/fred/series/categories',
+      '/fred/release/sources',
+    ]);
+    await expect(service.getSeriesCategories('GDP', ctx)).rejects.toMatchObject({
+      code: JsonRpcErrorCode.SerializationError,
+    });
+    await expect(service.getReleaseSources(53, ctx)).rejects.toMatchObject({
+      code: JsonRpcErrorCode.SerializationError,
+    });
+  });
+
+  it('rejects overload without starting a fetch or waiting for an in-flight request', async () => {
+    const held = Promise.withResolvers<Response>();
+    mockFetch.mockReturnValue(held.promise);
+    const pending = Promise.allSettled(
+      Array.from({ length: 160 }, (_, i) => service.getSeriesById(String(i), ctx)),
+    );
+    try {
+      await expect(service.getSeriesById('GDP', ctx)).rejects.toMatchObject({
+        code: JsonRpcErrorCode.RateLimited,
+        data: { reason: 'pacer_shed', retryAfter: expect.any(Number) },
+      });
+      expect(mockFetch).toHaveBeenCalledTimes(10);
+    } finally {
+      service.dispose();
+      held.resolve(makeOkResponse({ seriess: [] }));
+      await pending;
+    }
+  });
+
   it.each([
     ['series', 'The series does not exist.', 'series_not_found'],
     ['category', 'The category does not exist.', 'category_not_found'],
@@ -281,6 +469,7 @@ describe('FredApiService', () => {
     'Value of filter_variable is not one of: frequency, units, seasonal_adjustment.',
     'Value "state" for variable tag_names does not exist. Other diagnostic.',
     'Value "test-key" for variable tag_names does not exist.',
+    'There are 2001 vintage dates in the specified real-time period: invalid.',
   ])('keeps an unrelated or unsafe HTTP 400 diagnostic generic', async (message) => {
     mockFetch.mockResolvedValueOnce(
       Response.json(
@@ -420,7 +609,12 @@ describe('FredApiService', () => {
   });
 
   it('requests ascending calendar pages and retains the unpaged count after the end', async () => {
-    const firstDate = { date: '2026-11-20', release_id: 50, release_name: 'Employment Situation' };
+    const firstDate = {
+      date: '2026-11-20',
+      release_id: 50,
+      release_name: 'Employment Situation',
+      release_last_updated: '2026-12-04 07:50:37-06',
+    };
     const secondDate = {
       date: '2026-11-23',
       release_id: 53,
@@ -571,7 +765,7 @@ describe('FredApiService', () => {
       );
       const outcome = expect(service.getSeriesById('UNRATE', ctx)).rejects.toMatchObject({
         code,
-        data: { status, retryAfter: '1', retryAttempts: 4 },
+        data: { status, retryAfter: 1, retryAttempts: 4 },
       });
       await vi.runAllTimersAsync();
       await outcome;
@@ -609,7 +803,7 @@ describe('FredApiService', () => {
         service.getReleaseDates({ release_id: 50 }, ctx),
       ).rejects.toMatchObject({
         code: JsonRpcErrorCode.ServiceUnavailable,
-        data: { status: 503, retryAfter: '1' },
+        data: { status: 503, retryAfter: 1 },
       });
       await vi.runAllTimersAsync();
       await outcome;

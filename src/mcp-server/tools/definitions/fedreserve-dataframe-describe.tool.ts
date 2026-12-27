@@ -13,7 +13,7 @@ import { getCanvasBridge } from '@/services/canvas-bridge/canvas-bridge.js';
 export const fedreserveDataframeDescribeTool = tool('fedreserve_dataframe_describe', {
   title: 'Describe FRED Dataframes',
   description:
-    'List active canvas dataframes created by fedreserve_get_observations spills (df_<id> handles) or registered via fedreserve_dataframe_query register_as (caller-selected names), with provenance, TTL, column schema, and row count. Optionally filter to a single dataframe by name. Unavailable when the server sets CANVAS_PROVIDER_TYPE=none.',
+    'List active canvas dataframes staged by fedreserve_get_observations or fedreserve_get_regional_data (df_<id> handles), or registered via fedreserve_dataframe_query register_as (caller-selected names), with provenance, TTL, column schema, and row count. Optionally filter to a single dataframe by name. Unavailable when the server sets CANVAS_PROVIDER_TYPE=none.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
 
   errors: [
@@ -30,7 +30,7 @@ export const fedreserveDataframeDescribeTool = tool('fedreserve_dataframe_descri
     name: z
       .string()
       .optional()
-      .describe('Exact table name to describe a single dataframe. Omit to list all.'),
+      .describe('Table name, trimmed and matched without regard to case. Omit to list all.'),
   }),
 
   output: z.object({
@@ -99,7 +99,7 @@ export const fedreserveDataframeDescribeTool = tool('fedreserve_dataframe_descri
           nullable: c.nullable ?? true,
         })),
       })),
-      ...(input.name && entries.length === 0 && { missing_name: input.name }),
+      ...(input.name !== undefined && entries.length === 0 && { missing_name: input.name }),
     };
   },
 

@@ -6,6 +6,7 @@
 import type { HandlerContext, ReasonOf } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import type { AnyToolDefinition } from '@cyanheads/mcp-ts-core/tools';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fedreserveSearchSeriesTool } from '@/mcp-server/tools/definitions/fedreserve-search-series.tool.js';
 import { FredDomainError } from '@/services/fred/fred-error.js';
@@ -262,7 +263,6 @@ describe('fedreserveSearchSeriesTool', () => {
     { filter_value: 'Monthly' },
     { filter_variable: 'frequency', filter_value: '' },
     { filter_variable: 'frequency', filter_value: '   ' },
-    { filter_value: '' },
     { filter_value: '\t\n' },
   ])('rejects an incomplete or blank filter pair before fetching: %j', async (filter) => {
     const result = await runToolContract(fedreserveSearchSeriesTool, {
@@ -281,6 +281,50 @@ describe('fedreserveSearchSeriesTool', () => {
     });
     expect(JSON.stringify(result.content)).toContain('filter_value');
     expect(JSON.stringify(result.content)).toContain('Recovery:');
+    expect(mockSearchSeries).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { filter_value: '' },
+    { filter_variable: '', filter_value: '', search_type: '', tag_names: '  ' },
+  ])('treats empty form fields as absent: %j', async (fields) => {
+    const result = await runToolContract<AnyToolDefinition>(fedreserveSearchSeriesTool, {
+      query: 'unemployment',
+      ...fields,
+    });
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).not.toHaveProperty('active_filters');
+    expect(mockSearchSeries).toHaveBeenCalledWith(
+      { query: 'unemployment', limit: 20 },
+      expect.anything(),
+    );
+  });
+
+  it('normalizes semicolon tags with comma and accented names alongside filters', async () => {
+    const result = await runToolContract(fedreserveSearchSeriesTool, {
+      query: 'x',
+      tag_names: ' ; USA ; San Germán;;University of California, Davis; ',
+      filter_variable: 'frequency',
+      filter_value: 'M',
+    });
+    const tag_names = 'usa;san germán;university of california, davis';
+    expect(mockSearchSeries).toHaveBeenCalledWith(
+      expect.objectContaining({ tag_names, filter_value: 'Monthly' }),
+      expect.anything(),
+    );
+    expect(result.structuredContent).toMatchObject({
+      active_filters: { tag_names, frequency: 'Monthly' },
+    });
+    expect(JSON.stringify(result.content)).toContain(tag_names);
+  });
+
+  it('rejects a separator-only tag list without sending an unfiltered request', async () => {
+    const result = await runToolContract(fedreserveSearchSeriesTool, {
+      query: 'x',
+      tag_names: ' ; ; ',
+    });
+    expect(result.structuredContent).toMatchObject({ error: { data: { reason: 'invalid_tag' } } });
+    expect(JSON.stringify(result.content)).toContain('include_tags');
     expect(mockSearchSeries).not.toHaveBeenCalled();
   });
 

@@ -37,7 +37,7 @@ export const fedreserveDataframeDropToolDef = tool('fedreserve_dataframe_drop', 
       .string()
       .min(1)
       .describe(
-        'Exact table name from fedreserve_dataframe_describe, including caller-selected names.',
+        'Table name from fedreserve_dataframe_describe, trimmed and matched without regard to case. Includes caller-selected names.',
       ),
   }),
 
@@ -55,8 +55,8 @@ export const fedreserveDataframeDropToolDef = tool('fedreserve_dataframe_drop', 
     }
 
     ctx.log.info('fedreserve_dataframe_drop', { name: input.name });
-    const dropped = await bridge.drop(ctx, input.name);
-    return { dropped, name: input.name };
+    const registered = await bridge.drop(ctx, input.name);
+    return { dropped: registered !== false, name: registered || input.name };
   },
 
   format: (result) => {

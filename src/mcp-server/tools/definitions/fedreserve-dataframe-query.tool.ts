@@ -15,7 +15,7 @@ import { getCanvasBridge } from '@/services/canvas-bridge/canvas-bridge.js';
 export const fedreserveDataframeQueryTool = tool('fedreserve_dataframe_query', {
   title: 'Query FRED Dataframes',
   description:
-    'Run a single-statement SELECT against active canvas dataframes created by fedreserve_get_observations spills or registered via fedreserve_dataframe_query register_as. Standard DuckDB SQL — joins, aggregates, window functions, CTEs all supported. Reference dataframes by their df_<id> handles from fedreserve_get_observations, caller-selected register_as names from fedreserve_dataframe_query, or any active name listed by fedreserve_dataframe_describe. Read-only: writes, DDL, DROP, COPY, PRAGMA, ATTACH, and external-file table functions are rejected. System catalogs are denied at the bridge layer. Optional register_as chains the result as a new dataframe with a fresh TTL. Unavailable when the server sets CANVAS_PROVIDER_TYPE=none.',
+    'Run one DuckDB SELECT with joins, aggregates, window functions or CTEs. Use df_<id> handles from fedreserve_get_observations or fedreserve_get_regional_data, register_as names from fedreserve_dataframe_query, or active names listed by fedreserve_dataframe_describe. Writes, DDL, DROP, COPY, PRAGMA, ATTACH, external-file table functions and system catalogs are denied. Optional register_as chains the result as a new dataframe with a fresh TTL. Unavailable when the server sets CANVAS_PROVIDER_TYPE=none.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
 
   errors: [
@@ -40,7 +40,7 @@ export const fedreserveDataframeQueryTool = tool('fedreserve_dataframe_query', {
       .string()
       .min(1)
       .describe(
-        'Single-statement SELECT against active canvas dataframes (df_<id> handles from fedreserve_get_observations or caller-selected register_as tables from fedreserve_dataframe_query). Standard DuckDB SQL — joins, aggregates, window functions, CTEs all supported. BIGINT columns (COUNT/SUM results) serialize as JSON strings — CAST(col AS DOUBLE) in projections for inline arithmetic.',
+        'Single-statement SELECT against active canvas dataframes (df_<id> handles from fedreserve_get_observations or fedreserve_get_regional_data, or caller-selected register_as tables from fedreserve_dataframe_query). Standard DuckDB SQL — joins, aggregates, window functions, CTEs all supported. BIGINT columns (COUNT/SUM results) serialize as JSON strings — CAST(col AS DOUBLE) in projections for inline arithmetic.',
       ),
     register_as: z
       .string()

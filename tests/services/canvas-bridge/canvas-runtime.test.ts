@@ -3,6 +3,8 @@
  * @module tests/services/canvas-bridge/canvas-runtime.test
  */
 
+// Load the native binding with the suite so the first query measures the same work as later queries.
+import '@duckdb/node-api';
 import { type Context, z } from '@cyanheads/mcp-ts-core';
 import {
   CanvasRegistry,
@@ -73,6 +75,59 @@ describe('installed canvas runtime', () => {
     await canvas.shutdown(ctx());
     resetServerConfig();
     vi.unstubAllEnvs();
+  });
+
+  describe('mixed-case registered names', () => {
+    let state: Context['state'];
+    beforeEach(async () => {
+      state = ctx().state;
+      const registration = await runToolContract(
+        withSharedState(fedreserveDataframeQueryTool, state),
+        { sql: 'SELECT 1 AS x', register_as: 'My_Table' },
+      );
+      expect(registration.structuredContent).toMatchObject({ registered_as: 'My_Table' });
+    });
+    it('resolves names like DuckDB without using unchecked names as metadata keys', async () => {
+      const query = withSharedState(fedreserveDataframeQueryTool, state);
+      const describeTable = withSharedState(fedreserveDataframeDescribeTool, state);
+      const drop = withSharedState(buildFedreserveDataframeDropTool(true), state);
+      const duplicate = await runToolContract(query, {
+        sql: 'SELECT 2 AS x',
+        register_as: 'my_table',
+      });
+      expect(duplicate.structuredContent).toMatchObject({
+        error: { data: { reason: 'register_as_clash' } },
+      });
+      for (const name of ['my table', '/', '  ', 'not-active', 'My_Kable']) {
+        expect((await runToolContract(describeTable, { name })).structuredContent).toMatchObject({
+          dataframes: [],
+          missing_name: name,
+        });
+        expect((await runToolContract(drop, { name })).structuredContent).toMatchObject({
+          dropped: false,
+          name,
+        });
+      }
+      for (const name of ['my_table', ' My_Table ', ' MY_TABLE ']) {
+        const result = await runToolContract(describeTable, { name });
+        expect(result.structuredContent).toMatchObject({ dataframes: [{ name: 'My_Table' }] });
+        expect(JSON.stringify(result.content)).toContain('My_Table');
+      }
+    });
+    it('drops by normalized name and removes the registered metadata', async () => {
+      const describeTable = withSharedState(fedreserveDataframeDescribeTool, state);
+      const drop = withSharedState(buildFedreserveDataframeDropTool(true), state);
+      const result = await runToolContract(drop, { name: ' my_TABLE ' });
+      expect(result.structuredContent).toEqual({ name: 'My_Table', dropped: true });
+      expect(JSON.stringify(result.content)).toContain('My_Table');
+      expect((await runToolContract(describeTable, {})).structuredContent).toEqual({
+        dataframes: [],
+      });
+      expect((await runToolContract(drop, { name: 'My_Table' })).structuredContent).toEqual({
+        name: 'My_Table',
+        dropped: false,
+      });
+    });
   });
 
   it('registers, describes, queries, and drops observation strings using the production dependency', async () => {
@@ -481,113 +536,147 @@ describe('installed canvas runtime', () => {
     }
   });
 
-  it('preserves provider counts across previews, caps, empty pages, and chained dataframes', async () => {
-    const context = ctx();
-    const state = context.state;
-    const registered = await getCanvasBridge()!.registerDataframe(context, {
-      rows: Array.from({ length: 12 }, (_, i) => ({ i })),
-      sourceTool: 'fedreserve_get_observations',
-      queryParams: {},
+  describe('provider counts', () => {
+    let name: string;
+    let state: Context['state'];
+    beforeEach(async () => {
+      const context = ctx();
+      state = context.state;
+      const registered = await getCanvasBridge()!.registerDataframe(context, {
+        rows: Array.from({ length: 12 }, (_, i) => ({ i })),
+        sourceTool: 'fedreserve_get_observations',
+        queryParams: {},
+      });
+      expect(registered).toBeDefined();
+      name = registered!.tableName;
     });
-    expect(registered).toBeDefined();
-    const name = registered!.tableName;
-    const queryTool = withSharedState(fedreserveDataframeQueryTool, state);
-    const query = (input: z.input<typeof queryTool.input>) => runToolContract(queryTool, input);
-    const cases = [
-      { input: { sql: `SELECT i FROM ${name}`, preview: 2, row_limit: 20 }, count: 12, length: 2 },
-      {
-        input: { sql: `SELECT i FROM ${name}`, preview: 2, row_limit: 4 },
-        count: 4,
-        length: 2,
-        truncated: true,
+    it.each(['previews and caps', 'chained dataframes'])(
+      'preserves counts across %s',
+      async (mode) => {
+        const queryTool = withSharedState(fedreserveDataframeQueryTool, state);
+        const query = (input: z.input<typeof queryTool.input>) => runToolContract(queryTool, input);
+        const cases =
+          mode === 'previews and caps'
+            ? [
+                {
+                  input: { sql: `SELECT i FROM ${name}`, preview: 2, row_limit: 20 },
+                  count: 12,
+                  length: 2,
+                },
+                {
+                  input: { sql: `SELECT i FROM ${name}`, preview: 2, row_limit: 4 },
+                  count: 4,
+                  length: 2,
+                  truncated: true,
+                },
+                { input: { sql: `SELECT i FROM ${name} LIMIT 2 OFFSET 20` }, count: 0, length: 0 },
+              ]
+            : [
+                {
+                  input: {
+                    sql: `SELECT i FROM ${name}`,
+                    register_as: 'df_FIRST_TABLE',
+                    preview: 2,
+                    row_limit: 4,
+                  },
+                  count: 12,
+                  length: 2,
+                },
+                {
+                  input: {
+                    sql: 'SELECT i FROM df_FIRST_TABLE WHERE i >= 3',
+                    register_as: 'df_NEXT1_TABLE',
+                    preview: 1,
+                    row_limit: 4,
+                  },
+                  count: 9,
+                  length: 1,
+                },
+                {
+                  input: {
+                    sql: 'SELECT i FROM df_NEXT1_TABLE WHERE i >= 9',
+                    preview: 2,
+                    row_limit: 3,
+                  },
+                  count: 3,
+                  length: 2,
+                },
+              ];
+        for (const entry of cases) {
+          const { input, count, length } = entry;
+          const result = await query(input);
+          expect(result.isError, JSON.stringify({ input, result })).toBeFalsy();
+          expect(result.structuredContent).toMatchObject({ row_count: count });
+          expect(
+            fedreserveDataframeQueryTool.output.parse(result.structuredContent).rows,
+          ).toHaveLength(length);
+          const content = JSON.stringify(result.content);
+          if ('truncated' in entry && entry.truncated) {
+            expect(result.structuredContent).toHaveProperty('truncated', true);
+            expect(result.structuredContent).not.toHaveProperty('totalCount');
+            expect(content).toContain('capped at 4');
+            expect(content).toContain('register_as');
+            expect(content).not.toContain('4 total');
+          } else {
+            expect(result.structuredContent).not.toHaveProperty('truncated');
+            expect(result.structuredContent).toHaveProperty('totalCount', count);
+            expect(content).toContain(`${count} total`);
+          }
+        }
       },
-      { input: { sql: `SELECT i FROM ${name} LIMIT 2 OFFSET 20` }, count: 0, length: 0 },
-      {
-        input: {
-          sql: `SELECT i FROM ${name}`,
-          register_as: 'df_FIRST_TABLE',
-          preview: 2,
-          row_limit: 4,
-        },
-        count: 12,
-        length: 2,
-      },
-      {
-        input: {
-          sql: 'SELECT i FROM df_FIRST_TABLE WHERE i >= 3',
-          register_as: 'df_NEXT1_TABLE',
-          preview: 1,
-          row_limit: 4,
-        },
-        count: 9,
-        length: 1,
-      },
-      {
-        input: { sql: 'SELECT i FROM df_NEXT1_TABLE WHERE i >= 9', preview: 2, row_limit: 3 },
-        count: 3,
-        length: 2,
-      },
-    ];
-    for (const { input, count, length, truncated } of cases) {
-      const result = await query(input);
-      expect(result.isError, JSON.stringify({ input, result })).toBeFalsy();
-      expect(result.structuredContent).toMatchObject({ row_count: count });
-      expect(fedreserveDataframeQueryTool.output.parse(result.structuredContent).rows).toHaveLength(
-        length,
-      );
-      const content = JSON.stringify(result.content);
-      if (truncated) {
-        expect(result.structuredContent).toHaveProperty('truncated', true);
-        expect(result.structuredContent).not.toHaveProperty('totalCount');
-        expect(content).toContain('capped at 4');
-        expect(content).toContain('register_as');
-        expect(content).not.toContain('4 total');
-      } else {
-        expect(result.structuredContent).not.toHaveProperty('truncated');
-        expect(result.structuredContent).toHaveProperty('totalCount', count);
-        expect(content).toContain(`${count} total`);
-      }
-    }
-    const invalid = await query({ sql: 'SELECT 1', row_limit: 10001 });
+    );
+  });
+
+  it('rejects a row limit above 10,000', async () => {
+    const invalid = await runToolContract(fedreserveDataframeQueryTool, {
+      sql: 'SELECT 1',
+      row_limit: 10001,
+    });
     expect(invalid.isError).toBe(true);
     expect(invalid.structuredContent).toMatchObject({ error: { code: -32602 } });
     expect(JSON.stringify(invalid.content)).toContain('row_limit');
   });
 
-  it('describes typed NULLs, empty tables, and chained columns from DuckDB', async () => {
-    const state = ctx().state;
-    const queryTool = withSharedState(fedreserveDataframeQueryTool, state);
-    const describeTool = withSharedState(fedreserveDataframeDescribeTool, state);
-    const typed = [
-      { name: 'v', type: 'DOUBLE', nullable: true },
-      { name: 'amount', type: 'DECIMAL(10,2)', nullable: true },
-    ];
-    const projection = 'SELECT CAST(NULL AS DOUBLE) AS v, CAST(1.2 AS DECIMAL(10,2)) AS amount';
-    for (const { sql, name, columns, count } of [
-      { sql: projection, name: 'df_TYPED_00001', columns: typed, count: 1 },
-      { sql: `${projection} WHERE FALSE`, name: 'df_EMPTY_00001', columns: typed, count: 0 },
-      {
-        sql: 'SELECT v, amount, CAST(1 AS BIGINT) AS n FROM df_TYPED_00001',
-        name: 'df_CHAIN_00001',
-        columns: [...typed, { name: 'n', type: 'BIGINT', nullable: true }],
-        count: 1,
-      },
-    ]) {
-      const registered = await runToolContract(queryTool, { sql, register_as: name, preview: 0 });
-      expect(registered.structuredContent).toMatchObject({
-        registered_as: name,
-        row_count: count,
-        rows: [],
-        totalCount: count,
-      });
-      const described = await runToolContract(describeTool, { name });
-      expect(described.structuredContent).toMatchObject({
-        dataframes: [{ name, column_schema: columns }],
-      });
-      for (const column of columns)
-        expect(JSON.stringify(described.content)).toContain(column.type);
-    }
-  });
+  it.each([true, false])(
+    'describes typed NULLs and chained columns from DuckDB (empty=%s)',
+    async (empty) => {
+      const state = ctx().state;
+      const queryTool = withSharedState(fedreserveDataframeQueryTool, state);
+      const describeTool = withSharedState(fedreserveDataframeDescribeTool, state);
+      const typed = [
+        { name: 'v', type: 'DOUBLE', nullable: true },
+        { name: 'amount', type: 'DECIMAL(10,2)', nullable: true },
+      ];
+      const projection = 'SELECT CAST(NULL AS DOUBLE) AS v, CAST(1.2 AS DECIMAL(10,2)) AS amount';
+      for (const { sql, name, columns, count } of [
+        ...(empty
+          ? [{ sql: `${projection} WHERE FALSE`, name: 'df_EMPTY_00001', columns: typed, count: 0 }]
+          : [
+              { sql: projection, name: 'df_TYPED_00001', columns: typed, count: 1 },
+              {
+                sql: 'SELECT v, amount, CAST(1 AS BIGINT) AS n FROM df_TYPED_00001',
+                name: 'df_CHAIN_00001',
+                columns: [...typed, { name: 'n', type: 'BIGINT', nullable: true }],
+                count: 1,
+              },
+            ]),
+      ]) {
+        const registered = await runToolContract(queryTool, { sql, register_as: name, preview: 0 });
+        expect(registered.structuredContent).toMatchObject({
+          registered_as: name,
+          row_count: count,
+          rows: [],
+          totalCount: count,
+        });
+        const described = await runToolContract(describeTool, { name });
+        expect(described.structuredContent).toMatchObject({
+          dataframes: [{ name, column_schema: columns }],
+        });
+        for (const column of columns)
+          expect(JSON.stringify(described.content)).toContain(column.type);
+      }
+    },
+  );
 
   it('keeps SQL NULL distinct from empty text and text null in a capped result', async () => {
     const result = await runToolContract(fedreserveDataframeQueryTool, {
@@ -770,7 +859,8 @@ describe('installed canvas runtime', () => {
       });
       expect(result.isError).toBeFalsy();
       const output = fedreserveGetObservationsTool.output.parse(result.structuredContent);
-      expect(output.dataset).toMatchObject({ row_count: 100, preview_rows: 20, truncated: false });
+      expect(output.dataset).toMatchObject({ row_count: 100, preview_rows: 100, truncated: false });
+      expect(output.series.map((s) => s.observations.length)).toEqual([50, 50]);
       expect(result.structuredContent).toHaveProperty('totalCount', 1342);
       expect(result.structuredContent).toHaveProperty(
         'notice',
@@ -947,11 +1037,19 @@ describe('installed canvas runtime', () => {
         ({ request }) => new URL(request.url).pathname === '/series',
       );
       expect(seriesCalls).toHaveLength(6);
-      for (const { request } of seriesCalls) {
-        const params = new URL(request.url).searchParams;
-        expect(params.has('realtime_start')).toBe(false);
-        expect(params.has('realtime_end')).toBe(false);
-      }
+      expect(
+        seriesCalls.map(({ request }) => {
+          const params = new URL(request.url).searchParams;
+          return [params.get('realtime_start'), params.get('realtime_end')];
+        }),
+      ).toEqual([
+        [null, null],
+        [null, null],
+        ['1776-07-04', '9999-12-31'],
+        ['1776-07-04', '9999-12-31'],
+        ['2025-08-01', '9999-12-31'],
+        ['2025-08-01', '9999-12-31'],
+      ]);
     } finally {
       http.restore();
     }

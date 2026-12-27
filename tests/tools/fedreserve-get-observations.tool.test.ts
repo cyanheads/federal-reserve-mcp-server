@@ -58,6 +58,403 @@ describe('fedreserveGetObservationsTool', () => {
     registerDataframe.mockReset();
   });
 
+  it.each([
+    { units: 'pc1' },
+    { realtime_start: '2025-08-01', frequency: 'q', units: 'lin' },
+    { realtime_end: '1776-07-04', units: 'pch' },
+    { realtime_start: '9999-12-31', units: 'log' },
+  ] as const)(
+    'lets FRED decide native frequency and single vintage requests %o',
+    async (params) => {
+      mockGetObservations.mockResolvedValueOnce(UNRATE_OBS);
+      const result = await runToolContract(fedreserveGetObservationsTool, {
+        series_ids: 'GDPC1',
+        ...params,
+      });
+      expect(result.isError).toBeFalsy();
+      expect(mockGetObservations).toHaveBeenCalledWith(
+        expect.objectContaining(params),
+        expect.anything(),
+      );
+    },
+  );
+
+  it.each([
+    { realtime_start: '2025-08-01' },
+    { realtime_end: '2015-01-15' },
+    { realtime_start: '2015-01-15', realtime_end: '2015-01-16' },
+  ])('rejects multi-vintage transforms before any lookup %o', async (dates) => {
+    const result = await runToolContract(fedreserveGetObservationsTool, {
+      series_ids: 'GDPC1,PCECC96',
+      units: 'pc1',
+      ...dates,
+    });
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ValidationError,
+        data: {
+          reason: 'invalid_realtime_transform',
+          recovery: { hint: expect.stringContaining('lin') },
+        },
+      },
+    });
+    expect(JSON.stringify(result.content)).toContain('invalid_realtime_transform');
+    expect(mockGetObservations).not.toHaveBeenCalled();
+    expect(mockGetSeriesById).not.toHaveBeenCalled();
+  });
+
+  it('retains frequency diagnostics and shared validation recovery with deferred IDs', async () => {
+    mockGetObservations
+      .mockRejectedValueOnce(new FredDomainError('frequency_too_high', "Allowed: 'q', 'a'."))
+      .mockRejectedValue(new FredDomainError('frequency_too_high', "Allowed: 'a'."));
+    const result = await runToolContract(fedreserveGetObservationsTool, {
+      series_ids: 'A,B,C,D,E,F,G,H,I,J,K',
+      frequency: 'd',
+    });
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ValidationError,
+        data: {
+          reason: 'frequency_too_high',
+          deferred_ids: ['K'],
+          recovery: { hint: expect.stringContaining('lower frequency') },
+        },
+      },
+    });
+    const text = JSON.stringify(result.content);
+    for (const value of [
+      "A: Allowed: 'q', 'a'.",
+      "J: Allowed: 'a'.",
+      'Deferred IDs: K',
+      'lower frequency',
+    ])
+      expect(text).toContain(value);
+  });
+
+  it('retains validation without a shared reason when FRED diagnostics differ', async () => {
+    mockGetObservations
+      .mockRejectedValueOnce(new FredDomainError('frequency_too_high', "Allowed: 'q'."))
+      .mockRejectedValueOnce(new McpError(JsonRpcErrorCode.ValidationError, 'Invalid date.'));
+    const result = await runToolContract(fedreserveGetObservationsTool, { series_ids: 'A,B' });
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ValidationError,
+        data: {
+          failed: [
+            { series_id: 'A', reason: 'frequency_too_high' },
+            { series_id: 'B', error: 'Invalid date.' },
+          ],
+        },
+      },
+    });
+    expect(JSON.stringify(result.content)).not.toContain('partial_failure');
+  });
+
+  it.each(['A', 'A,B', 'A,B,C'])('keeps vintage counts and recovery for %s', async (series_ids) => {
+    const recovery = { hint: 'Split the real-time window or move realtime_start later.' };
+    for (const count of [5177, 2100])
+      mockGetObservations.mockRejectedValueOnce(
+        new McpError(JsonRpcErrorCode.ValidationError, `${count} vintage dates exceed 2000.`, {
+          reason: 'too_many_vintages',
+          recovery,
+        }),
+      );
+    mockGetObservations.mockResolvedValueOnce(UNRATE_OBS);
+    const result = await runToolContract(fedreserveGetObservationsTool, {
+      series_ids,
+      realtime_start: '1776-07-04',
+    });
+    const failed = [
+      { series_id: 'A', reason: 'too_many_vintages', recovery },
+      { series_id: 'B', reason: 'too_many_vintages', recovery },
+    ];
+    if (series_ids === 'A,B,C') {
+      expect(result.structuredContent).toMatchObject({ series: [{ series_id: 'C' }], failed });
+    } else {
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          data: { reason: 'too_many_vintages', recovery, ...(series_ids === 'A,B' && { failed }) },
+        },
+      });
+    }
+    const text = JSON.stringify(result.content).replaceAll('\\', '');
+    for (const value of ['5177', '2000', 'too_many_vintages', 'Split the real-time window'])
+      expect(text).toContain(value);
+    if (series_ids !== 'A') expect(text).toContain('2100');
+  });
+
+  it.each([true, false])('preserves rate-limited batches (blocked=%s)', async (blocked) => {
+    const data = { retryAfter: 600, ...(blocked && { reason: 'upstream_blocked' }) };
+    mockGetObservations.mockRejectedValue(
+      new McpError(JsonRpcErrorCode.RateLimited, 'Limited', data),
+    );
+    const result = await runToolContract(fedreserveGetObservationsTool, { series_ids: 'A,B' });
+    expect(result.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.RateLimited, data },
+    });
+    expect(JSON.stringify(result.content)).toContain(blocked ? 'upstream_blocked' : 'Limited');
+  });
+
+  it('uses the latest vintage title and merges adjacent labels without filling gaps or missing fields', async () => {
+    mockGetObservations.mockResolvedValueOnce(UNRATE_OBS);
+    const adjustment = { seasonal_adjustment: 'Adjusted' };
+    const dates = (realtime_start: string, realtime_end: string, units?: string) => ({
+      realtime_start,
+      realtime_end,
+      ...adjustment,
+      ...(units && { units }),
+    });
+    mockGetSeriesById.mockResolvedValueOnce({
+      seriess: [
+        {
+          ...dates('2016-01-01', '9999-12-31', '2017 dollars'),
+          title: 'New name',
+          frequency: 'Quarterly',
+          last_updated: 'today',
+        },
+        { ...dates('2012-01-01', '2012-02-28', '2009 dollars'), title: 'Old name' },
+        dates('2012-02-29', '2012-12-31', '2009 dollars'),
+        dates('2014-01-01', '2014-12-31', '2009 dollars'),
+        dates('2015-01-01', '2015-12-31'),
+      ],
+    });
+    const result = await runToolContract(fedreserveGetObservationsTool, {
+      series_ids: 'GDPC1',
+      realtime_start: '2012-01-01',
+    });
+    const out = fedreserveGetObservationsTool.output.parse(result.structuredContent).series[0];
+    expect(out).toMatchObject({
+      ...adjustment,
+      title: 'New name',
+      native_frequency: 'Quarterly',
+      units_history: [
+        dates('2012-01-01', '2012-12-31', '2009 dollars'),
+        dates('2014-01-01', '2014-12-31', '2009 dollars'),
+        dates('2015-01-01', '2015-12-31'),
+        dates('2016-01-01', '9999-12-31', '2017 dollars'),
+      ],
+    });
+    for (const k of ['series_units', 'last_updated', 'aggregation'])
+      expect(out).not.toHaveProperty(k);
+    expect(result.structuredContent).toHaveProperty('notice', expect.stringContaining('units'));
+    for (const value of [
+      '2009 dollars',
+      '2017 dollars',
+      '2015-12-31',
+      'New name',
+      'Quarterly',
+      'Adjusted',
+      'units',
+    ])
+      expect(JSON.stringify(result.content)).toContain(value);
+  });
+
+  it('renders native frequency, current timestamp and requested default averaging despite native cadence', async () => {
+    mockGetObservations.mockResolvedValueOnce(UNRATE_OBS);
+    mockGetSeriesById.mockResolvedValueOnce({
+      seriess: [{ frequency: 'Daily', title: 'Example', last_updated: '2026-12-24 16:03:36-06' }],
+    });
+    const result = await runToolContract(fedreserveGetObservationsTool, {
+      series_ids: 'A',
+      frequency: 'd',
+    });
+    expect(result.structuredContent).toMatchObject({
+      series: [
+        {
+          native_frequency: 'Daily',
+          title: 'Example',
+          last_updated: '2026-12-24 16:03:36-06',
+          aggregation: { frequency: 'd', method: 'avg' },
+        },
+      ],
+    });
+    for (const value of ['Daily', 'Example', '2026-12-24 16:03:36-06', 'avg'])
+      expect(JSON.stringify(result.content)).toContain(value);
+  });
+
+  it.each([
+    ['W', 'Weekly', '2026-12-19', 'm', '2026-12-01', true],
+    ['W', 'Weekly', '2026-12-26', 'm', '2026-12-01', false],
+    ['D', 'Daily', '2026-12-18', 'wesu', '2026-12-20', false],
+    ['D', 'Daily, 7-Day', '2026-12-18', 'wesu', '2026-12-20', true],
+    ['D', 'Daily', '2026-12-18', 'bwem', '2026-12-21', true],
+    ['BW', 'Biweekly', '2026-12-10', 'q', '2026-10-01', true],
+    ['D', 'Daily', '2026-12-23', 'sa', '2026-07-01', true],
+    ['D', 'Daily', '2026-12-23', 'a', '2026-01-01', true],
+    ['W', 'Weekly', '2026-12-19', 'w', '2026-12-25', false],
+    ['W', 'Weekly', '2026-12-19', 'm', '2026-11-01', false],
+    ['W', 'Weekly', '2026-12-19', 'm', '2026-12-01', false, '.'],
+  ] as const)(
+    'checks %s %s through %s in %s %s (warning=%s)',
+    async (frequency_short, frequency, observation_end, target, date, warn, value: string = '557000') => {
+      mockGetObservations.mockResolvedValueOnce({ units: 'lin', observations: [{ date, value }] });
+      mockGetSeriesById.mockResolvedValueOnce({
+        seriess: [{ frequency_short, frequency, observation_end }],
+      });
+      const result = await runToolContract(fedreserveGetObservationsTool, {
+        series_ids: 'ICSA',
+        frequency: target,
+        aggregation_method: 'sum',
+        observation_end: date,
+        sort_order: 'desc',
+      });
+      expect(result.structuredContent).toMatchObject({
+        series: [
+          { aggregation: { frequency: target, method: 'sum' }, observations: [{ date, value }] },
+        ],
+      });
+      for (const surface of [
+        JSON.stringify(result.structuredContent),
+        JSON.stringify(result.content),
+      ]) {
+        expect(surface.includes('incomplete')).toBe(warn);
+        if (warn)
+          for (const label of [date, observation_end, 'ICSA']) expect(surface).toContain(label);
+      }
+    },
+  );
+
+  it('combines snapshot cutoff, annual-rate and canvas notices on an ascending page', async () => {
+    mockGetObservations.mockResolvedValue(UNRATE_OBS);
+    mockGetSeriesById.mockResolvedValue({
+      seriess: [
+        {
+          frequency_short: 'W',
+          observation_end: '2020-03-10',
+          seasonal_adjustment_short: 'SAAR',
+          units: '2009 dollars',
+        },
+      ],
+    });
+    mockGetCanvasBridge.mockReturnValue({ registerDataframe });
+    registerDataframe.mockResolvedValue({
+      rowCount: 6,
+      tableName: 'df_WATCH_LIST1',
+      expiresAt: '2026-05-22T00:00:00.000Z',
+    });
+    const result = await runToolContract(fedreserveGetObservationsTool, {
+      series_ids: 'A,B',
+      frequency: 'm',
+      aggregation_method: 'sum',
+      realtime_start: '2020-03-12',
+      realtime_end: '2020-03-12',
+    });
+    for (const label of ['2020-03-10', 'annualized', 'incomplete', 'Staged 6 rows']) {
+      expect(result.structuredContent).toHaveProperty('notice', expect.stringContaining(label));
+      expect(JSON.stringify(result.content)).toContain(label);
+    }
+  });
+
+  it.each(['asc', 'desc'] as const)(
+    'applies the preview threshold across unequal staged pages (%s)',
+    async (sort_order) => {
+      mockGetCanvasBridge.mockReturnValue({ registerDataframe });
+      for (const count of [500, 501]) {
+        const ordered = sort_order === 'asc' ? DAILY_ROWS : DAILY_ROWS.toReversed();
+        const long = ordered.slice(0, count - 3);
+        mockGetObservations
+          .mockResolvedValueOnce({ units: 'lin', observations: long })
+          .mockResolvedValueOnce(UNRATE_OBS);
+        registerDataframe.mockResolvedValueOnce({
+          rowCount: count,
+          tableName: 'df_WATCH_LIST1',
+          expiresAt: '2026-05-22T00:00:00.000Z',
+        });
+        const result = await runToolContract(fedreserveGetObservationsTool, {
+          series_ids: 'A,B',
+          sort_order,
+        });
+        const shown =
+          count === 500 ? long : sort_order === 'asc' ? long.slice(-10) : long.slice(0, 10);
+        const output = fedreserveGetObservationsTool.output.parse(result.structuredContent);
+        expect(output.dataset).toMatchObject({
+          row_count: count,
+          preview_rows: count === 500 ? 500 : 13,
+        });
+        expect(output.series[0]?.observations).toEqual(shown);
+        expect(output.series[1]?.observations).toEqual(UNRATE_OBS.observations);
+        expect(JSON.stringify(result.content)).toContain(
+          `Preview rows: ${count === 500 ? 500 : 13}`,
+        );
+      }
+    },
+  );
+
+  it.each([false, true])(
+    'pages aggregates by lookahead and never stages the extra row (more=%s)',
+    async (more) => {
+      mockGetCanvasBridge.mockReturnValue({ registerDataframe });
+      registerDataframe.mockResolvedValueOnce({
+        rowCount: 4,
+        tableName: 'df_WATCH_LIST1',
+        expiresAt: '2026-05-22T00:00:00.000Z',
+      });
+      mockGetObservations.mockResolvedValue({
+        ...UNRATE_OBS,
+        count: 17,
+        observations: UNRATE_OBS.observations.slice(0, more ? 3 : 2),
+      });
+      const result = await runToolContract(fedreserveGetObservationsTool, {
+        series_ids: 'A,B',
+        frequency: 'm',
+        limit: 2,
+        offset: 1,
+      });
+      expect(mockGetObservations).toHaveBeenCalledWith(
+        expect.objectContaining({ limit: 3, offset: 1 }),
+        expect.anything(),
+      );
+      expect(registerDataframe.mock.calls[0]?.[1].rows).toHaveLength(4);
+      expect(registerDataframe.mock.calls[0]?.[1].queryParams).toMatchObject({
+        limit: 2,
+        offset: 1,
+      });
+      expect(result.structuredContent).toHaveProperty('total_observations', 4);
+      expect(JSON.stringify(result.content)).not.toContain('2020-03-01');
+      if (more) {
+        expect(result.structuredContent).not.toHaveProperty('totalCount');
+        expect(JSON.stringify(result.content)).toContain('A: 3, B: 3');
+      } else {
+        expect(result.structuredContent).toHaveProperty('totalCount', 6);
+        expect(result.structuredContent).not.toHaveProperty('message');
+      }
+    },
+  );
+
+  it('discloses uncertainty at the frequency ceiling and advances fallback by visible rows', async () => {
+    mockGetCanvasBridge.mockReturnValue({ registerDataframe });
+    registerDataframe.mockResolvedValueOnce({
+      rowCount: 100_000,
+      tableName: 'df_WATCH_LIST1',
+      expiresAt: '2026-05-22T00:00:00.000Z',
+    });
+    mockGetObservations.mockResolvedValue({
+      units: 'lin',
+      count: 200_000,
+      observations: Array.from({ length: 100_000 }, () => ({ date: '2024-01-01', value: '1' })),
+    });
+    const input = { series_ids: 'A', frequency: 'm', offset: 7 } as const;
+    const result = await runToolContract(fedreserveGetObservationsTool, {
+      ...input,
+      limit: 100_000,
+    });
+    expect(mockGetObservations).toHaveBeenCalledWith(
+      expect.objectContaining({ limit: 100_000 }),
+      expect.anything(),
+    );
+    expect(result.structuredContent).not.toHaveProperty('totalCount');
+    expect(result.structuredContent).toHaveProperty(
+      'notice',
+      expect.stringContaining('Check offset 100007'),
+    );
+    expect(JSON.stringify(result.content)).toContain('Check offset 100007');
+    const fallback = await runToolContract(fedreserveGetObservationsTool, input);
+    expect(fallback.structuredContent).not.toHaveProperty('totalCount');
+    expect(fallback.structuredContent).toHaveProperty('message', expect.stringContaining('A: 27'));
+    expect(JSON.stringify(fallback.content)).toContain('A: 27');
+  });
+
   it('returns inline observations for a single short series', async () => {
     mockGetObservations.mockResolvedValueOnce(UNRATE_OBS);
 
@@ -363,7 +760,7 @@ describe('fedreserveGetObservationsTool', () => {
     expect(output.dataset).toMatchObject({
       name: 'df_VNIQM_2I6I7',
       row_count: 100,
-      preview_rows: 20,
+      preview_rows: 100,
       truncated: false,
     });
     expect(result.structuredContent).toHaveProperty('totalCount', 1342);
@@ -447,7 +844,7 @@ describe('fedreserveGetObservationsTool', () => {
         offset: 50,
       });
       const output = fedreserveGetObservationsTool.output.parse(result.structuredContent);
-      expect(output.dataset).toMatchObject({ row_count: 100, preview_rows: 20, truncated: false });
+      expect(output.dataset).toMatchObject({ row_count: 100, preview_rows: 100, truncated: false });
       expect(output.message).toBe(
         `Keep the same filters, sort_order ${sort_order} and limit 50. Request each series with its next offset (UNRATE: 100).`,
       );
@@ -752,12 +1149,12 @@ describe('fedreserveGetObservationsTool', () => {
     mockGetObservations.mockRejectedValueOnce(
       new McpError(JsonRpcErrorCode.RateLimited, 'FRED returned HTTP 429.', {
         status: 429,
-        retryAfter: '1',
+        retryAfter: 1,
       }),
     );
     const result = await runToolContract(fedreserveGetObservationsTool, { series_ids: 'UNRATE' });
     expect(result.structuredContent).toMatchObject({
-      error: { code: JsonRpcErrorCode.RateLimited, data: { retryAfter: '1' } },
+      error: { code: JsonRpcErrorCode.RateLimited, data: { retryAfter: 1 } },
     });
     expect(JSON.stringify(result.content)).toContain('FRED returned HTTP 429.');
   });
@@ -1215,6 +1612,7 @@ describe('fedreserveGetObservationsTool', () => {
         'GDPC1',
         expect.anything(),
         'optional',
+        { realtime_start: '2025-08-01', realtime_end: '2025-08-01' },
       );
       const output = fedreserveGetObservationsTool.output.parse(snapshot.structuredContent);
       expect(output.series[0]?.observations).toEqual([
@@ -1272,7 +1670,7 @@ describe('fedreserveGetObservationsTool', () => {
           units: 'pch',
           frequency: 'q',
           aggregation_method: 'avg',
-          limit: 20,
+          limit: 21,
         },
         expect.anything(),
       );
@@ -1357,6 +1755,11 @@ describe('fedreserveGetObservationsTool', () => {
           { series_id: 'GDPC1', ...input, limit: 20 },
           expect.anything(),
         );
+        expect(mockGetSeriesById).toHaveBeenCalledWith('GDPC1', expect.anything(), 'optional', {
+          realtime_start: '1776-07-04',
+          realtime_end: '9999-12-31',
+          ...input,
+        });
         const output = fedreserveGetObservationsTool.output.parse(result.structuredContent);
         expect(output.series[0]?.observations[0]).toEqual({
           date: '2025-04-01',

@@ -1,7 +1,7 @@
 /**
  * @fileoverview Retrieve metadata for one or more FRED series — title, units,
  * frequency, seasonal adjustment, observation range, popularity, and optional
- * notes, tags, and release mapping.
+ * notes, tags, categories, and release mapping.
  * Returns partial success when some IDs fail.
  * @module mcp-server/tools/definitions/fedreserve-get-series
  */
@@ -10,6 +10,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { internalError, JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdown } from '@cyanheads/mcp-ts-core/utils';
 import { prepareSeriesBatch } from '@/mcp-server/tools/prepare-series-batch.js';
+import { throwBatchFailure } from '@/mcp-server/tools/series-batch-failure.js';
 import { FredDomainError } from '@/services/fred/fred-error.js';
 import { getFredApiService } from '@/services/fred/fred-service.js';
 
@@ -29,7 +30,7 @@ const SeriesMetaSchema = z.object({
   units: z.string().describe('Units of measurement.'),
   frequency: z.string().describe('Data frequency.'),
   seasonal_adjustment: z.string().describe('Seasonal adjustment status.'),
-  last_updated: z.string().describe('ISO 8601 last update date.'),
+  last_updated: z.string().describe('FRED last update timestamp with a US Central offset.'),
   observation_start: z.string().optional().describe('Earliest available observation date.'),
   observation_end: z.string().optional().describe('Latest available observation date.'),
   popularity: z.number().optional().describe('Popularity score (0–100) when provided.'),
@@ -37,6 +38,18 @@ const SeriesMetaSchema = z.object({
     .string()
     .optional()
     .describe('Full FRED notes when include_notes is true and notes exist.'),
+  categories: z
+    .array(
+      z
+        .object({
+          id: z.number().int().describe('Category ID accepted by fedreserve_browse_categories.'),
+          name: z.string().describe('FRED category name.'),
+          parent_id: z.number().int().optional().describe('Parent category ID when supplied.'),
+        })
+        .describe('A category containing this series.'),
+    )
+    .optional()
+    .describe('Categories when include_categories is true and the lookup succeeds.'),
   tags: z
     .array(z.string())
     .optional()
@@ -66,7 +79,7 @@ export function buildFedreserveGetSeriesTool(clampLimits: boolean) {
   return tool('fedreserve_get_series', {
     title: 'Get FRED Series Metadata',
     description:
-      'Retrieve FRED series metadata: title, units, frequency, seasonal adjustment, range, and popularity. Process up to 50 normalized IDs per call; deferred_ids lists remaining IDs. Request notes for methodology and source terms, tags for fedreserve_search_series, or release mapping for fedreserve_get_release. Returns partial success when some IDs fail.',
+      'Retrieve FRED series metadata, including title, units, frequency, seasonal adjustment, range and popularity. Process 50 IDs per call, or 25 with tags, categories or release mapping. Request deferred_ids next. Ask for notes for methodology and source terms, tags for fedreserve_search_series, categories for fedreserve_browse_categories or release IDs for fedreserve_get_release. Returns partial success when some IDs fail.',
     annotations: { readOnlyHint: true, openWorldHint: true },
 
     errors: [
@@ -87,7 +100,8 @@ export function buildFedreserveGetSeriesTool(clampLimits: boolean) {
       {
         reason: 'partial_failure',
         code: JsonRpcErrorCode.ServiceUnavailable,
-        when: 'Every processed ID in a multi-series batch failed.',
+        when: 'Every processed ID failed without a shared validation or rate-limit code.',
+        thrownBy: 'service',
         recovery: 'Check the failed array for per-ID errors and retry failed IDs individually.',
       },
     ],
@@ -103,9 +117,13 @@ export function buildFedreserveGetSeriesTool(clampLimits: boolean) {
             .describe('Series IDs; comma-separated entries are accepted.'),
         ])
         .describe(
-          clampLimits
-            ? 'Up to 100 IDs; trimmed, uppercased and deduplicated. Process the first 50 and return the rest in deferred_ids.'
-            : 'Up to 50 IDs; trimmed, uppercased and deduplicated.',
+          `Up to ${clampLimits ? 100 : 50} IDs, trimmed, uppercased and deduplicated. Process 50, or 25 with include_categories, include_tags or include_release. The rest appear in deferred_ids.`,
+        ),
+      include_categories: z
+        .boolean()
+        .default(false)
+        .describe(
+          'Fetch categories for fedreserve_browse_categories in one bounded request per resolved series.',
         ),
       include_release: z
         .boolean()
@@ -147,18 +165,26 @@ export function buildFedreserveGetSeriesTool(clampLimits: boolean) {
       deferred_ids: z
         .array(z.string().describe('Normalized series ID to request next.'))
         .optional()
-        .describe('Unprocessed IDs beyond the 50-ID processing limit.'),
+        .describe(
+          'Unprocessed IDs beyond 50, or 25 when requesting categories, tags or release mapping.',
+        ),
     }),
 
     enrichment: {
       notice: z
         .string()
         .optional()
-        .describe('Series IDs whose optional release or tag lookups are unavailable.'),
+        .describe('Series IDs whose optional release, tag or category lookups are unavailable.'),
     },
 
     async handler(input, ctx) {
-      const { ids, deferredIds } = prepareSeriesBatch(input.series_ids, 50, clampLimits, ctx);
+      const enrich = input.include_release || input.include_tags || input.include_categories;
+      const { ids, deferredIds } = prepareSeriesBatch(
+        input.series_ids,
+        enrich ? 25 : 50,
+        clampLimits,
+        ctx,
+      );
       ctx.log.info('fedreserve_get_series', { count: ids.length });
 
       const fred = getFredApiService();
@@ -214,35 +240,27 @@ export function buildFedreserveGetSeriesTool(clampLimits: boolean) {
       }
 
       if (series.length === 0 && failed.length > 0) {
-        const details = failed.map(({ id, error }) => `${id}: ${error}`).join('\n');
-        const deferredDetails =
-          deferredIds.length > 0 ? `\nDeferred IDs: ${deferredIds.join(', ')}.` : '';
-        throw ctx.fail(
-          'partial_failure',
-          `All ${ids.length} processed series failed.\n${details}${deferredDetails}`,
-          {
-            failed,
-            ...(deferredIds.length > 0 && { deferred_ids: deferredIds }),
-          },
-        );
+        throwBatchFailure(failed, results, deferredIds, ctx);
       }
 
-      if (input.include_release || input.include_tags) {
+      if (enrich) {
         const lookups = await Promise.all(
           series.map(async (entry) => ({
             entry,
             results: await Promise.allSettled([
               input.include_release ? fred.getSeriesRelease(entry.id, ctx) : undefined,
               input.include_tags ? fred.getSeriesTags(entry.id, ctx) : undefined,
+              input.include_categories ? fred.getSeriesCategories(entry.id, ctx) : undefined,
             ]),
           })),
         );
         ctx.signal.throwIfAborted();
         const releasesUnavailable: string[] = [];
         const tagsUnavailable: string[] = [];
+        const categoriesUnavailable: string[] = [];
         for (const {
           entry,
-          results: [releaseResult, tagResult],
+          results: [releaseResult, tagResult, categoryResult],
         } of lookups) {
           if (input.include_release) {
             const release = SeriesReleaseEnvelope.safeParse(optionalLookupResult(releaseResult))
@@ -255,6 +273,11 @@ export function buildFedreserveGetSeriesTool(clampLimits: boolean) {
             if (tags) entry.tags = tags;
             else tagsUnavailable.push(entry.id);
           }
+          if (input.include_categories) {
+            const categories = optionalLookupResult(categoryResult);
+            if (categories) entry.categories = categories;
+            else categoriesUnavailable.push(entry.id);
+          }
         }
         const notices: string[] = [];
         if (releasesUnavailable.length > 0)
@@ -265,6 +288,8 @@ export function buildFedreserveGetSeriesTool(clampLimits: boolean) {
           notices.push(
             `Tags unavailable for ${tagsUnavailable.join(', ')}; series metadata is complete.`,
           );
+        if (categoriesUnavailable.length > 0)
+          notices.push(`Categories unavailable for ${categoriesUnavailable.join(', ')}.`);
         if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
       }
       return { series, failed, ...(deferredIds.length > 0 && { deferred_ids: deferredIds }) };
@@ -297,6 +322,17 @@ export function buildFedreserveGetSeriesTool(clampLimits: boolean) {
         if (s.tags) {
           if (s.tags.length === 0) lines.push('**Tags:** None.');
           else lines.push('**Tags:**', ...s.tags.map((tag) => `- ${escapeMarkdownInline(tag)}`));
+        }
+        if (s.categories) {
+          lines.push(
+            s.categories.length
+              ? '**Categories:** Pass a category ID to fedreserve_browse_categories.'
+              : '**Categories:** None.',
+          );
+          for (const category of s.categories)
+            lines.push(
+              `- ${category.id} — ${escapeMarkdownInline(category.name)}${category.parent_id === undefined ? '' : ` (parent ${category.parent_id})`}`,
+            );
         }
         if (s.release)
           lines.push(
