@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "federal-reserve-mcp-server",
   "version": "0.5.1",
-  "description": "Search and fetch ~800K Federal Reserve economic time-series from the FRED API via MCP. STDIO or Streamable HTTP.",
+  "description": "Query FRED and ALFRED time series, release tables, regional data, and FOMC meetings, statements and minutes. STDIO or Streamable HTTP.",
   "author": { "name": "cyanheads" },
   "repository": {
     "type": "git",
@@ -41,7 +41,7 @@
     "fred_clamp_limits": {
       "type": "boolean",
       "title": "Defer excess series IDs",
-      "description": "Accept up to 100 series IDs and return unprocessed IDs for the next call. Disable to reject batches above 10 observation IDs or 50 metadata IDs.",
+      "description": "Accept up to 100 series IDs, or 10 for observations and 50 for metadata when disabled. Process 10 observation IDs or 50 metadata IDs (25 with tags, categories or release mapping). Return remaining IDs in deferred_ids.",
       "default": true,
       "required": false
     }

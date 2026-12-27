@@ -1,6 +1,6 @@
 # federal-reserve-mcp-server - Directory Structure
 
-Generated on: 2026-12-13 20:50:37
+Generated on: 2026-12-27 15:58:50
 
 ```text
 federal-reserve-mcp-server/
@@ -137,7 +137,6 @@ federal-reserve-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   ├── split-changelog.ts
 │   └── tree.ts
@@ -158,19 +157,30 @@ federal-reserve-mcp-server/
 │   │       │   ├── fedreserve-dataframe-describe.tool.ts
 │   │       │   ├── fedreserve-dataframe-drop.tool.ts
 │   │       │   ├── fedreserve-dataframe-query.tool.ts
+│   │       │   ├── fedreserve-get-fomc.tool.ts
 │   │       │   ├── fedreserve-get-observations.tool.ts
+│   │       │   ├── fedreserve-get-regional-data.tool.ts
+│   │       │   ├── fedreserve-get-release-table.tool.ts
 │   │       │   ├── fedreserve-get-release.tool.ts
 │   │       │   ├── fedreserve-get-series.tool.ts
 │   │       │   ├── fedreserve-list-release-dates.tool.ts
 │   │       │   └── fedreserve-search-series.tool.ts
+│   │       ├── observation-metadata.ts
 │   │       ├── optional-iso-date.ts
-│   │       └── prepare-series-batch.ts
+│   │       ├── prepare-series-batch.ts
+│   │       └── series-batch-failure.ts
 │   ├── services/
+│   │   ├── board/
+│   │   │   ├── board-page.ts
+│   │   │   ├── fomc-calendar.ts
+│   │   │   └── fomc-document.ts
 │   │   ├── canvas-bridge/
 │   │   │   └── canvas-bridge.ts
 │   │   └── fred/
 │   │       ├── fred-error.ts
 │   │       ├── fred-service.ts
+│   │       ├── regional-data.ts
+│   │       ├── release-table.ts
 │   │       └── types.ts
 │   └── index.ts
 ├── tests/
@@ -189,11 +199,16 @@ federal-reserve-mcp-server/
 │       ├── fedreserve-dataframe-describe.tool.test.ts
 │       ├── fedreserve-dataframe-drop.tool.test.ts
 │       ├── fedreserve-dataframe-query.tool.test.ts
+│       ├── fedreserve-get-fomc.tool.test.ts
 │       ├── fedreserve-get-observations.tool.test.ts
+│       ├── fedreserve-get-regional-data.tool.test.ts
+│       ├── fedreserve-get-release-table.tool.test.ts
 │       ├── fedreserve-get-release.tool.test.ts
 │       ├── fedreserve-get-series.tool.test.ts
 │       ├── fedreserve-list-release-dates.tool.test.ts
-│       └── fedreserve-search-series.tool.test.ts
+│       ├── fedreserve-search-series.tool.test.ts
+│       ├── fred-data-fixtures.ts
+│       └── verified-id-lookups.test.ts
 ├── .dockerignore
 ├── .env.example
 ├── .gitattributes

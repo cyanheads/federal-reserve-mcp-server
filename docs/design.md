@@ -1,297 +1,124 @@
 # federal-reserve-mcp-server — Design
 
-## MCP Surface
+Query FRED and ALFRED time series, release tables, regional data, and FOMC meetings, statements and minutes. STDIO or Streamable HTTP.
 
-### Tools
+## MCP surface
 
-8 tools (+1 opt-in dataframe drop):
+[The capability reference](../README.md#capability-reference) covers all 12 tool contracts. Nine tools read external data. Describe and query work on a tenant's local canvas. Drop is destructive and registered as disabled by default. The server publishes the workflow guide at `skill://federal-reserve-guide/SKILL.md`, with no separate economic data resources or prompts.
 
-| Name | Description | Key Inputs | Annotations |
-|:-----|:------------|:-----------|:------------|
-| `fedreserve_search_series` | Full-text search across FRED series titles, units, frequency, and tags. Returns matching series IDs with titles, units, frequency, observation ranges, and last-updated dates for use in follow-up observation or metadata calls. Supports post-search filtering by frequency, units, or seasonal adjustment status. To find series for a specific release, use `fedreserve_get_release` instead. | `query` (text), `search_type?` (enum: full_text, series_id — default full_text), `filter_variable?` (enum: frequency, units, seasonal_adjustment), `filter_value?`, `tag_names?` (semicolon-delimited), `limit?`, `offset?` | `readOnlyHint: true`, `openWorldHint: true` |
-| `fedreserve_get_series` | Retrieves metadata with optional release mapping, tags and complete source notes. Normalizes and deduplicates IDs, processes the first 50 unique IDs, and returns excess IDs in `deferred_ids`. | `series_ids` (string, comma-separated string, or array; up to 100 IDs by default), `include_release?`, `include_notes?`, `include_tags?` (all default false) | `readOnlyHint: true`, `openWorldHint: true` |
-| `fedreserve_get_observations` | Fetches date/value observations (with optional ALFRED point-in-time or vintage-history `realtime_start`/`realtime_end`) and optional native-unit metadata for up to 10 processed series; excess IDs are deferred. Multi-series or >500-row results spill to a fresh DataCanvas table. Previews show the newest fetched rows without changing full-page counts, bounds, or per-series continuation offsets. | `series_ids` (up to 100 by default), `observation_start?`, `observation_end?`, `realtime_start?`, `realtime_end?`, `units?`, `frequency?`, `aggregation_method?`, `sort_order?` (asc/desc), `limit?` (1–100000 per series), `offset?` | `readOnlyHint: true`, `openWorldHint: true` |
-| `fedreserve_browse_categories` | Navigates the FRED category tree. Every category returns a popularity-descending page of direct series (with observation ranges) and their total alongside its children. | `category_id?` (default 0), `series_limit?` (default 10, max 1000), `series_offset?` | `readOnlyHint: true`, `openWorldHint: true` |
-| `fedreserve_get_release` | Returns metadata and associated series for a FRED release (e.g., Employment Situation, Consumer Price Index). Accepts a `release_id` integer or a name query — the name path fetches all releases via `/fred/releases` and matches client-side (FRED has no server-side release search). Returns release name, link, scheduled dates, and a paginated list of its series (with observation ranges). | `release_id?` (integer), `release_search?` (text — case-insensitive substring match against release names; one of the two required), `series_limit?`, `series_offset?` | `readOnlyHint: true`, `openWorldHint: true` |
-| `fedreserve_list_release_dates` | Pages scheduled dates across releases in an inclusive UTC calendar window. Each row supplies its release ID for detail lookup. | `start_date?`, `end_date?`, `limit?` (default 50, max 1000), `offset?` | `readOnlyHint: true`, `openWorldHint: true` |
-| `fedreserve_dataframe_describe` | List active canvas dataframes created by `fedreserve_get_observations` spills (`df_<id>`) or registered via `fedreserve_dataframe_query` `register_as` (caller-selected names), with provenance, TTL, schema, and row count. Read-only. | `name?` (table name, omit to list all) | `readOnlyHint: true`, `idempotentHint: true`, `openWorldHint: false` |
-| `fedreserve_dataframe_query` | Run a single-statement SELECT across active canvas dataframes (`df_<id>` handles from `fedreserve_get_observations` or caller-selected `register_as` tables). Supports joins, aggregates, window functions, and CTEs. `register_as` persists the result as a new dataframe with a fresh TTL. Writes, DDL, DROP, COPY, PRAGMA, ATTACH, and external-file table functions are rejected by the framework SQL gate. System catalogs are denied at the bridge layer. | `sql` (SELECT statement), `register_as?` (new df name), `preview?` (rows inline), `row_limit?` (default 1000, max 10000) | `readOnlyHint: true`, `idempotentHint: true`, `openWorldHint: false` |
-| `fedreserve_dataframe_drop` _(opt-in)_ | Drop a canvas dataframe by name. Idempotent — returns `dropped: false` when nothing matched. Exposed only when `FRED_DATAFRAME_DROP_ENABLED=true`; off by default since TTL handles cleanup. | `name` (`df_<id>` or caller-selected `register_as` name) | `readOnlyHint: false`, `idempotentHint: true`, `openWorldHint: false`, `destructiveHint: true` |
+| Tool | Source | Result |
+|:-----|:-------|:-------|
+| `fedreserve_search_series` | `/series/search` | Matching series, count, paging and normalized filters |
+| `fedreserve_get_series` | `/series`, optional `/series/tags`, `/series/categories`, `/series/release` | Metadata, optional notes, tags, categories and release mapping |
+| `fedreserve_get_observations` | `/series/observations`, optional `/series` | Per-series pages, vintage-aware labels and optional dataset |
+| `fedreserve_browse_categories` | `/category`, `/category/children`, `/category/series` | Category, children and directly attached series |
+| `fedreserve_get_release` | `/releases`, `/release`, `/release/series`, optional `/release/dates` and `/release/sources` | Release, series page, schedule and publisher credits |
+| `fedreserve_list_release_dates` | `/releases/dates` | Chronological dates or complete release groups |
+| `fedreserve_get_release_table` | `/release/tables`, `/release` for verification | Distinct sections, tables and lines in hierarchy order |
+| `fedreserve_get_regional_data` | `/geofred/series/group`, `/geofred/series/data`, `/series` for verification | Group coverage, ranked rows and optional dataset |
+| `fedreserve_get_fomc` | Board calendar, historical index, year and document pages | Meeting entries, linked materials, document text or minutes outline |
+| `fedreserve_dataframe_describe` | Tenant canvas and `ctx.state` | Active tables with schema, provenance and expiry |
+| `fedreserve_dataframe_query` | DuckDB | SELECT results and optional derived table |
+| `fedreserve_dataframe_drop` | Tenant canvas and `ctx.state` | Table name and `dropped` flag |
 
-Search filter pairs are atomic: both members must be present and nonblank. Values are trimmed; known frequency and seasonal-adjustment short codes and labels use FRED's canonical labels, and frequency labels reduce to their base word. Units remain exact and case-sensitive. Search defaults to 20 rows; the final reachable page starts at offset 4000 and can request 1000 rows. Empty-page, exact-match and search-window guidance reaches both output surfaces.
+The external tools declare `readOnlyHint` and `openWorldHint`. All three dataframe tools declare `idempotentHint: true` and `openWorldHint: false`. Describe and query declare `readOnlyHint: true`. Drop declares `readOnlyHint: false` and `destructiveHint: true`. A query with `register_as` creates a new local table and repeating that name can fail.
 
-Date inputs on `fedreserve_get_observations` (`observation_start`, `observation_end`, `realtime_start`, `realtime_end`) and `fedreserve_list_release_dates` (`start_date`, `end_date`) share `OptionalIsoDateSchema`: calendar-valid `YYYY-MM-DD` dates are required, exact `""` is unset, whitespace/invalid dates fail schema validation, and reversed dates (or realtime dates before `1776-07-04`) fail before fetching. Each successful series reports the full fetched page's minimum/maximum dates before preview slicing, or `null` bounds when empty. A single empty series retains `no_observations_in_range`; a successful empty batch skips canvas. An entirely failed batch throws `partial_failure`. Aggregation without frequency returns a notice because FRED ignores the aggregation setting. Summing published annual-rate levels when downsampling produces a series-specific notice. The native seasonal-adjustment label accompanies observations when available.
+## Services and configuration
 
-Release schedules request up to five dates on or after today in UTC, including dates without data, in ascending order. Historical dates are filtered from the returned schedule. Unavailable schedules set `scheduled_dates_unavailable`, distinct from an empty successful schedule. Category and release series lists are ordered by popularity descending upstream, so paging follows the same ordering.
+[Startup](../src/index.ts) loads the [server configuration](../src/config/server-config.ts), initializes `FredApiService` and `CanvasBridge`, and constructs the three configuration-dependent tools before registration. HTTP defaults to stateless sessions. Canvas ownership follows the tenant, independent of HTTP session state. Both output surfaces carry the same data, including notices, continuation guidance and provenance.
 
-### Resources
+| Variable | Default | Effect |
+|:---------|:--------|:-------|
+| `FRED_API_KEY` | Required | Key for FRED and Maps. The server requires it at startup even for Board-only use. |
+| `FRED_BASE_URL` | `https://api.stlouisfed.org/fred` | Base for FRED paths. Remove the final `/fred` for Maps. |
+| `FRED_CLAMP_LIMITS` | `true` | Accept up to 100 supplied IDs. False limits input to 50 metadata or 10 observation IDs. |
+| `FRED_DATASET_TTL_SECONDS` | `86400` | Table lifetime from creation. Reads do not extend expiry. |
+| `FRED_DATAFRAME_DROP_ENABLED` | `false` | Enable explicit early removal of tables. |
+| `CANVAS_PROVIDER_TYPE` | `duckdb` | Use `none` to disable staging and SQL. The desktop bundle pins `none`. |
 
-`skill://federal-reserve-guide/SKILL.md` serves the published workflow guide. Economic data remains query-driven through tools; there are no standalone data resources.
+### Request policy
 
-### Prompts
+- All keyed requests, including retries and optional lookups, share a process-local pacer. It allows 40 starts per five seconds, 120 per minute and 10 concurrent requests. Up to 120 can queue with a 12-second wait limit per attempt. Teardown disposes the pacer. Other processes sharing a key consume the same upstream quota independently.
+- A primary FRED exchange has 15 seconds for headers and body. Transient retries share a 45-second deadline with a 1.5-second base delay. Optional reads get one two-second exchange after admission. Release detail, grouped calendars, release tables and regional data each have a 50-second overall deadline.
+- HTTP 403 starts a 600-second cooldown across FRED and Maps. `upstream_blocked` carries `RateLimited` and remaining `retryAfter` seconds. Preserve parsed retry guidance for 429 responses. Forward only safe FRED validation messages, never raw bodies or URLs containing keys. Parse completed responses outside retries. HTML or invalid JSON raises `SerializationError`.
+- Board requests use a separate HTTPS client and no FRED key. Validate each linked URL and redirect against the Board host and supported paths. Allow three redirects, eight seconds per attempt, one transient retry and 18 seconds per hop within a 50-second lookup. Parse HTML with `linkedom`.
+- Propagate caller cancellation through queues, body reads, optional lookups, page walks and SQL. Optional availability failures leave primary results intact. Preserve input errors.
 
-No prompts — the tool surface is self-sufficient for the domain's use cases.
+## Series and observations
 
----
+### Discovery and batching
 
-## Overview
+Search accepts `query` (alias `search_text`) and `search_type` (`full_text` or `series_id`). Both empty filter fields count as unset. An incomplete pair raises `invalid_filter`. Normalize known frequency and seasonal adjustment labels and codes, retaining exact case for units. Split `tag_names` on semicolons, trim and lowercase each tag and discard empty segments. Preserve commas inside names. Separators alone or a rejected tag raise `invalid_tag`. Search defaults to 20 rows, up to 1,000. The last accessible page starts at 4,000. Narrow the query on `search_offset_exceeded`.
 
-federal-reserve-mcp-server wraps the Federal Reserve Bank of St. Louis's FRED API, exposing ~800K economic time-series to agentic workflows. Users can resolve economic topics to series IDs, pull and compare observation data across date ranges, inspect release schedules and their constituent series, and navigate the category hierarchy. The primary audience is macro research workflows: analyzing rate environments, comparing price indices, correlating employment data with filing periods, or surfacing the latest data from a specific Fed release.
+Browse from `category_id: 0`. The category and release tools order directly associated series by descending popularity and page via `series_offset` and `series_limit` (respectively 10 and 20 by default, maximum 1,000). An empty page retains `series_count`. Unknown categories raise `category_not_found`.
 
----
+Both series tools accept `series_ids` (alias `series_id`) as a string or array. Split comma lists, trim, uppercase and check the nonempty input count before deduplicating in order. Empty or excessive lists raise `invalid_series_ids`. Process 10 observation IDs or 50 metadata IDs. Any of `include_tags`, `include_release` or `include_categories` reduces metadata work to 25 IDs even in strict mode. Each adds one optional read per successful series. `include_notes` uses the primary record. Notices identify unavailable optional lookups. Return the unprocessed unique IDs in `deferred_ids`.
 
-## Requirements
+FRED serves one series per request. Settle individual reads to keep successes alongside `failed` entries. Metadata failures carry `id` and `error`. Observation failures carry `series_id`, `error` and available `reason`, `recovery.hint` and `retryAfter`. A single missing series raises `series_not_found`. If every ID in a batch fails with the same validation or rate-limit code, preserve that code and any shared reason or recovery. Use the longest retry delay. Other wholly failed batches raise `partial_failure` (`ServiceUnavailable`). Retain failed and deferred IDs in error details.
 
-- Read-only access to the FRED public API (`api.stlouisfed.org/fred`)
-- Free API key required (`FRED_API_KEY` env var); one key covers all tool calls
-- Rate limit: 120 requests/minute per key — serial tool calls are well within limit; burst workflows (multi-series fetch) should batch where possible
-- Observation data are date + value pairs in JSON, with optional ALFRED point-in-time and vintage-history selection via `realtime_start` / `realtime_end` on `/series/observations`
-- DataCanvas (Node + DuckDB, on by default; `CANVAS_PROVIDER_TYPE=none` disables it) used for multi-series observation spillover; tools degrade gracefully when DataCanvas is unavailable (return an inline page per series with continuation guidance)
-- No write operations — the FRED API is read-only
+### Observation windows and transforms
 
----
+FRED tools accept calendar-valid `YYYY-MM-DD` dates. An exact empty string is unset. Reject reversed `observation_start` and `observation_end` (`invalid_observation_range`). For ALFRED use `realtime_start` and `realtime_end` on the same observations endpoint. Reversed bounds or dates before `1776-07-04` raise `invalid_realtime_range`.
 
-## Services
+- Omit both for the current vintage. Equal dates select a snapshot. A lone start extends to `9999-12-31` and a lone end back to `1776-07-04`. Returning revisions requires levels and no downsampling. Reject non-level multi-date transforms with `invalid_realtime_transform`. On `too_many_vintages`, split the realtime interval because the JSON limit of 2,000 applies to vintage dates independently of page size.
+- Request optional metadata for the effective vintage window. Use the latest metadata in that window for title and native frequency. Only current requests can include `last_updated`. Keep stable `series_units` and `seasonal_adjustment`. When a label varies or is missing in some vintages, omit that scalar and return a notice and chronological `units_history`. Merge adjacent identical labels while preserving gaps.
+- FRED computes `units` transforms against its history (`lin`, `chg`, `ch1`, `pch`, `pc1`, `pca`, `cch`, `cca`, `log`). Preserve `units_label` separately from native units. Observation values stay strings, including trailing zeros and the missing marker `"."`.
+- A requested `frequency` adds `aggregation` with the requested method (`avg` by default, `sum` or `eop`). Native frequency skips aggregation. A higher frequency can raise `frequency_too_high`. A method alone gets an ignored-method notice. Warn when summing annualized levels and when another daily, weekly or biweekly observation could fall within a returned aggregate period.
 
-| Service | Wraps | Used By |
-|:--------|:------|:--------|
-| `FredApiService` | FRED REST API (`api.stlouisfed.org/fred/`) | All tools |
-| `CanvasBridgeService` | Framework `DataCanvas` (`core.canvas`) | `fedreserve_get_observations`, `fedreserve_dataframe_describe`, `fedreserve_dataframe_query`, `fedreserve_dataframe_drop` |
+### Paging and staging
 
-`FredApiService` handles API key injection, JSON parsing, retry with backoff, and 429 rate-limit detection. A single base-URL config point makes staging vs. production swappable.
-
-`CanvasBridgeService` is an adapter over the framework `DataCanvas`. Responsibilities:
-
-- **`df_<id>` minting** — generates deterministic, opaque table names scoped to the current tenant and call.
-- **All-nullable schema derivation** — FRED observation values are strings and can be `"."` (missing); the bridge derives a schema where every column is nullable so missing values don't fail registration.
-- **Per-table TTL bookkeeping** — tracks provenance (source tool, query params, creation/expiry timestamps, truncation flag) alongside each registered dataframe. Expiry is fixed at creation; operations lazily remove expired tables without renewing them.
-- **Shared tenant canvas** — `DataCanvas.acquireShared` serializes first acquisition. Replacing an expired or absent canvas clears this tenant's stale provenance; describe, drop, and sweeps never create a canvas.
-- **Derived schemas** — `register_as` reads the named materialized table's `engineType` and nullability, preserving typed NULLs and empty-table schemas.
-- **System-catalog SQL denial** — bridge-layer pre-check rejects queries that reference `information_schema`, `pg_catalog`, `sqlite_master`, or `duckdb_*` before the framework SQL gate sees them, preventing enumeration of dataframes the caller doesn't hold a handle for.
-
-Implementation mirrors `src/services/canvas-bridge/` in secedgar-mcp-server.
-
-**Resilience:**
-
-| Concern | Decision |
-|:--------|:---------|
-| Retry boundary | Fetch and body read share a 15-second attempt timeout; transient retries share a 45-second deadline. Parse completed JSON outside retries. |
-| Backoff | 1.5-second base delay, with valid Retry-After preserved. |
-| HTTP errors | Exact FRED missing-entity/frequency messages carry typed reasons. Other 400s retain safe validation text. 429, unavailable upstream and timeout codes remain distinct; raw bodies and credential-bearing URLs are never exposed. |
-| Parse failure | Completed invalid JSON or HTML returns `SerializationError` without retrying. |
-| Optional reads | Native units, series tags, series-release mapping, and single-release schedules use one two-second attempt. Caller cancellation propagates; availability failures omit secondary data and disclose missing release mappings or schedules. |
-| Pagination | Search, direct category series, scheduled release dates, release series and observations expose upstream paging. Observation paging applies per series; preview counts never replace fetched counts. |
-
----
-
-## Config
-
-| Env Var | Required | Default | Description |
-|:--------|:---------|:--------|:------------|
-| `FRED_API_KEY` | Yes | — | FRED API key from stlouisfed.org |
-| `FRED_BASE_URL` | No | `https://api.stlouisfed.org/fred` | Override API base URL |
-| `FRED_DATASET_TTL_SECONDS` | No | `86400` | Dataframe lifetime from creation, in seconds. Reads do not renew expiry. |
-| `FRED_DATAFRAME_DROP_ENABLED` | No | `false` | Set to `true` to expose `fedreserve_dataframe_drop`. Off by default; TTL handles cleanup in normal operation. |
-| `FRED_CLAMP_LIMITS` | No | `true` | Accept up to 100 supplied IDs, normalize/deduplicate, process 10 observation IDs or 50 metadata IDs, and return the rest as `deferred_ids`. False restores strict 10/50 input limits. Deferrals are logged and counted. |
-| `CANVAS_PROVIDER_TYPE` | No | `duckdb` | Canvas engine backing the `fedreserve_dataframe_*` tools. `src/index.ts` applies the default after `.env` loads, so an unset or empty value resolves to `duckdb`; `none` disables the tools. `duckdb` fails closed on Cloudflare Workers. |
-
-Defined in `src/config/server-config.ts` as a Zod schema with `.env()` parsing.
-
----
-
-## Implementation Order
-
-1. Config (`server-config.ts`) — `FRED_API_KEY`, `FRED_BASE_URL`, `FRED_DATASET_TTL_SECONDS`, `FRED_DATAFRAME_DROP_ENABLED`, `FRED_CLAMP_LIMITS`
-2. `FredApiService` — base fetch, retry, 429 handling, key injection
-3. `fedreserve_search_series` — entry point for most workflows; tests search + filter paths
-4. `fedreserve_get_series` — metadata fetch, batch input (array of IDs)
-5. `fedreserve_get_observations` — observations + unit transform + DataCanvas spillover + `dataset` field in output
-6. `fedreserve_browse_categories` — category tree traversal
-7. `fedreserve_get_release` — release lookup by ID or name search
-8. `CanvasBridgeService` — `df_<id>` minting, all-nullable schema derivation, per-table TTL, system-catalog SQL denial
-9. `fedreserve_dataframe_describe` — list canvas dataframes with provenance and schema
-10. `fedreserve_dataframe_query` — single-statement SELECT with optional `register_as` chaining
-11. `fedreserve_dataframe_drop` _(opt-in)_ — conditional registration behind `FRED_DATAFRAME_DROP_ENABLED`
-
-Steps 8–11 depend on `fedreserve_get_observations` (step 5) being operational so there are dataframes to test against. Each step is independently testable against the live API.
-
----
-
-## Dataframe Tool Detail
-
-### `fedreserve_dataframe_describe`
-
-Lists all active canvas dataframes for the current tenant — both `df_<id>` tables spilled by `fedreserve_get_observations` and caller-selected `register_as` tables registered by `fedreserve_dataframe_query` — with provenance and schema. Read-only; triggers a lazy sweep of expired tables before responding.
-
-**Input:**
-- `name?` — optional table name to describe a single dataframe; omit to list all.
-
-**Output per dataframe entry:**
-- `name` — canvas table name, either generated or supplied to `register_as`
-- `source_tool` — tool that materialized this dataframe (`fedreserve_get_observations` or `fedreserve_dataframe_query`)
-- `query_params` — the input parameters the source call was made with (series IDs, date range, units, etc.)
-- `created_at` / `expires_at` — ISO 8601 timestamps; expiry is fixed when the table is created
-- `row_count` — rows registered
-- `truncated` / `max_rows?` — whether the upstream source was capped during materialization
-- `column_schema` — `[{ name, type, nullable }]`; observation columns are nullable, while registered SQL results use materialized DuckDB metadata
-
----
-
-### `fedreserve_dataframe_query`
-
-Runs a single SELECT against active canvas dataframes (`df_<id>` handles from `fedreserve_get_observations` or caller-selected `register_as` tables from `fedreserve_dataframe_query`) on the shared canvas. Standard DuckDB SQL — joins, aggregates, window functions, CTEs all supported.
-
-**Input:**
-- `sql` — single-statement SELECT. Reference dataframes by their `df_<id>` handles from `fedreserve_get_observations`, caller-selected `register_as` names from `fedreserve_dataframe_query`, or any active name listed by `fedreserve_dataframe_describe`.
-- `register_as?` — persist the result as a new dataframe. Choose an unused identifier such as `monthly_rates`. The new dataframe gets a fresh TTL independent of the source tables.
-- `preview?` — rows to include inline in the response (useful when chaining via `register_as`).
-- `row_limit?` — cap on returned rows (default 1000, max 10000). `register_as` materializes the full result; `preview` bounds its inline sample, including zero.
-
-An actual provider cap emits `truncated: true` and omits `totalCount`, which would otherwise imply a known full count. An exact-limit result or smaller inline preview retains the exact count. SQL NULL-containing rows use JSON rendering so NULL, empty strings, and the literal text `null` remain distinct.
-
-**SQL gate (four layers, framework-enforced):**
-1. Text-level deny-list — file/HTTP-reading table functions rejected before parse
-2. Statement count — must be exactly 1
-3. Statement type — must be `SELECT`
-4. EXPLAIN-plan walk — denied-function rescan over plan metadata
-
-**Bridge-layer additions:** `information_schema`, `pg_catalog`, `sqlite_master`, and `duckdb_*` catalog references are denied before the framework gate, so callers cannot enumerate dataframes they don't hold a handle for.
-
-**BIGINT note:** FRED observation values are strings in the upstream API; the bridge schema uses `VARCHAR` for the `value` column. Numeric columns derived by `register_as` chaining (COUNT, SUM, etc.) may be `BIGINT` — serialize as JSON strings for values outside the JS `Number` range. `CAST(col AS DOUBLE)` in projections for inline arithmetic.
-
----
-
-### `fedreserve_dataframe_drop` _(opt-in)_
-
-Drops a canvas dataframe by name. Annotations: `readOnlyHint: false`, `idempotentHint: true`, `destructiveHint: true`.
-
-- Opt-in via `FRED_DATAFRAME_DROP_ENABLED=true`; otherwise the tool remains registered as disabled.
-- Idempotent — returns `dropped: false` when the name doesn't match any active dataframe.
-- TTL handles cleanup in normal operation; this tool is for explicit early reclamation when an analysis is complete.
-
----
-
-## Error Contracts
-
-Declared `errors` entries for domain failures (`ctx.fail` type-checked against these):
-
-| Tool | reason | code | when | retryable? |
-|:-----|:-------|:-----|:-----|:-----------|
-| `fedreserve_get_series` | `series_not_found` | `NotFound` | Series ID exists in format but FRED returns no data | Yes — verify ID |
-| Both series tools | `partial_failure` | `ServiceUnavailable` | Every processed ID in a batch failed | Retry failed IDs individually |
-| Both series tools | `invalid_series_ids` | `ValidationError` | No normalized IDs, or the accepted batch limit was exceeded | No — correct the supplied IDs |
-| `fedreserve_get_observations` | `series_not_found` | `NotFound` | Series ID not found on FRED | Yes — verify ID |
-| `fedreserve_get_observations` | `frequency_too_high` | `ValidationError` | Requested `frequency` aggregation is higher than the series native frequency | No — use lower frequency or omit |
-| `fedreserve_get_observations` | `invalid_observation_range` | `ValidationError` | Start date is after end date | No — correct the date order |
-| `fedreserve_get_observations` | `invalid_realtime_range` | `ValidationError` | `realtime_start` is later than `realtime_end`, or either realtime date precedes `1776-07-04` | No — set valid real-time dates on or after `1776-07-04`, or omit |
-| `fedreserve_get_observations` | `no_observations_in_range` | `NotFound` | Valid series but date range contains no observations | No — expand range |
-| `fedreserve_search_series` | `invalid_filter` | `ValidationError` | A filter member is supplied without a complete nonblank pair | No — supply both members or omit both |
-| `fedreserve_get_release` | `release_not_found` | `NotFound` | `release_id` not found, or `release_search` matched no releases | Yes — try broader search or check ID |
-| `fedreserve_get_release` | `ambiguous_release_search` | `ValidationError` | `release_search` matched multiple releases with similar names (capped at 10 alternatives with `total_matches` and `truncated: true` when >10) | No — retry with a listed `release_id`, narrow `release_search`, or use `fedreserve_get_series` with `include_release: true` |
-| `fedreserve_list_release_dates` | `invalid_date_window` | `ValidationError` | Effective date range is reversed or outside the supported calendar | Supply valid start and end dates |
-| `fedreserve_search_series` | `invalid_tag` | `ValidationError` | Unknown FRED tag | Request `include_tags` on a known series |
-| `fedreserve_dataframe_query` | `register_as_clash` | `ValidationError` | Result name already exists | Choose a different name, or list active tables with `fedreserve_dataframe_describe` |
-| All dataframe tools | `canvas_unavailable` | `ServiceUnavailable` | `CANVAS_PROVIDER_TYPE` is not `duckdb` | No — set env var and restart |
-| FRED tools | _(baseline)_ | `ServiceUnavailable` / `RateLimited` / `Timeout` | Upstream availability failure | Transient primary requests retry within their deadline |
-
----
-
-## Domain Mapping
-
-| Noun | API Endpoints | Tools |
-|:-----|:-------------|:------|
-| Series | `/series`, `/series/search`, `/series/observations`, `/series/release` | `fedreserve_search_series`, `fedreserve_get_series`, `fedreserve_get_observations` |
-| Category | `/category`, `/category/children`, `/category/series` | `fedreserve_browse_categories` |
-| Release | `/release`, `/releases` (fetched in full for name search, client-side filtered), `/release/series` | `fedreserve_get_release` |
-| Release calendar | `/releases/dates` | `fedreserve_list_release_dates` |
-| Tag | `/series/tags`, used by `tag_names` on search | `fedreserve_get_series`, `fedreserve_search_series` |
-
----
-
-## Workflow Analysis
-
-**Common chain: resolve → fetch → compare**
-
-1. `fedreserve_search_series(query="unemployment rate")` → returns `UNRATE` and related series IDs
-2. `fedreserve_get_series(series_ids=["UNRATE","U6RATE"])` → confirm title, units, frequency
-3. `fedreserve_get_observations(series_ids=["UNRATE","U6RATE"], observation_start="2020-01-01", units="lin")` → published unemployment rates, with native units checked beside the values; the nonempty multi-series result spills to canvas
-
-**Release discovery chain**
-
-1. `fedreserve_get_release(release_search="Employment Situation")` → finds release ID + series list
-2. `fedreserve_get_series(series_ids=[...])` → narrow to relevant series (payrolls, UE rate)
-3. `fedreserve_get_observations(...)` → fetch latest cycle of data
-
-**Multi-series call mechanics:** Both `fedreserve_get_series` and `fedreserve_get_observations` accept an array of IDs but FRED has no batch endpoint — each ID is one upstream call. Fire all calls in parallel via `Promise.allSettled`; report per-series failures without tanking the whole result (partial success pattern). For `fedreserve_get_observations` with 10 series, that's 10 parallel requests; account for rate-limit accumulation against the 120 req/min budget.
-
-**`format()` completeness:** `format()` must render all observation data the `structuredContent` output carries — date/value pairs, series labels, units, and the `dataset` handle (if spilled). Claude Desktop reads `content[]` from `format()`; Claude Code reads `structuredContent`. A thin `format()` that returns only a summary line leaves Desktop clients blind to the actual data.
-
-**Dataframe chain: cross-series SQL analytics**
-
-1. `fedreserve_get_observations(series_ids=["UNRATE","CPIAUCSL"], observation_start="2010-01-01")` → spills both series to canvas; output includes `dataset.name`, such as `df_ABC12_DEF34`
-2. Describe the returned table, then call `fedreserve_dataframe_query` with `sql="SELECT date, MAX(CASE WHEN series_id='UNRATE' THEN TRY_CAST(NULLIF(value, '.') AS DOUBLE) END) AS unrate, MAX(CASE WHEN series_id='CPIAUCSL' THEN TRY_CAST(NULLIF(value, '.') AS DOUBLE) END) AS cpi FROM df_ABC12_DEF34 GROUP BY date"` and `register_as="df_PIVOT_00001"` to persist a numeric pivot with missing values preserved as NULL.
-3. Describe `df_PIVOT_00001`, then query `SELECT date, AVG(unrate) OVER (ORDER BY date ROWS BETWEEN 11 PRECEDING AND CURRENT ROW) AS rolling_12m_unrate FROM df_PIVOT_00001 ORDER BY date` for a rolling window. Verify monthly spacing before treating 12 rows as 12 months.
-4. Use `register_as` again to persist the enriched analysis as a fresh dataframe for follow-up calls without re-running the source query.
-
-This chain enables YoY comparisons, rolling averages, JOIN across series at different frequencies, and aggregation to custom periods — all without re-fetching upstream data.
-
-`fedreserve_get_observations` DataCanvas spillover:
+Apply `sort_order` (default `asc`), `limit` (1–100,000) and `offset` per series, counting vintage rows. An empty single series raises `no_observations_in_range`. In a batch, successful empty pages have null date bounds. FRED can report native counts on aggregate pages. When possible, request one extra row on frequency pages to detect continuation, then discard it before staging and computing offsets. Omit unverified `totalCount`. A full 100,000-row frequency page carries a notice to check the next offset.
 
 | Condition | Behavior |
 |:----------|:---------|
-| Single series, short range | Inline observations array. No `dataset` field in output. |
-| Multi-series or >500 rows | Up to 20 newest fetched rows distributed across series in requested order + `dataset.name` for a fresh table (3 nullable `VARCHAR` columns by default, or 5 including `realtime_start`/`realtime_end` when either realtime parameter is set) + per-series continuation offsets in `message` whenever rows remain upstream. Describe its schema, then query it with SELECT. |
-| Repeated observation fetch | Registers a fresh table; previous dataframes remain unchanged. |
-| Canvas unavailable (Workers / DuckDB disabled) | Full explicit page, or 20 rows per series by default, in request order with continuation offsets. No `dataset` field. |
+| No rows or one series through 500 rows | Inline only |
+| Nonempty multi-series page through 500 total rows | Stage a fresh table and show every row inline |
+| More than 500 total rows | Stage a fresh table and show up to 20 newest fetched rows distributed across series in requested order |
+| Canvas disabled or registration failed | Honor explicit page sizes inline, otherwise show up to 20 per series |
 
-The optional `dataset` object carries `name`, `row_count`, `expires_at`, actual `preview_rows`, and `truncated`. After successful registration, a shared `notice` reaches both response surfaces: call `fedreserve_dataframe_describe` with `{"name":"<dataset.name>"}`, then `fedreserve_dataframe_query` with `{"sql":"SELECT * FROM <dataset.name>"}`. No staging notice is returned when registration fails or canvas is disabled.
+With canvas enabled, the default fetch uses FRED's full upstream page. `observation_count`, date bounds and `total_observations` describe the page before a staged preview. Follow per-series offsets in `message`. A staging notice supplies describe and query calls. `dataset` carries `name`, `row_count`, `expires_at`, `preview_rows` and `truncated`. Staged observation tables have nullable string columns `series_id`, `date` and `value`, plus `realtime_start` and `realtime_end` when either vintage parameter was supplied.
 
----
+## Releases and calendars
 
-## Known Limitations
+Use exactly one of `release_id` and `release_search` (`missing_input` otherwise). Search compares names from `/releases` locally after folding case, accents, quote and dash variants and whitespace. Preserve the published spelling. A unique exact match takes priority over substring matches. No match raises `release_not_found`. For `ambiguous_release_search`, supply up to 10 original names and IDs in `search_alternatives`, plus `total_matches` and `truncated: true` if more exist.
 
-- **Multi-vintage ALFRED transforms**: FRED rejects non-`lin` `units` and `frequency` downsampling when `realtime_start` and `realtime_end` span multiple dates; set both to the same date for point-in-time transformed or downsampled snapshots.
-- **BLS freshness edge**: Some series FRED republishes from BLS lag by one release cycle. For hard-deadline freshness, pair with a BLS source.
-- **Rate limit**: 120 req/min per key. Parallel multi-tool workflows should be aware of accumulation across tools in the same session.
-- **Observation precision**: FRED returns values as strings to preserve trailing zeros; the service layer preserves string fidelity in the schema rather than coercing to float, avoiding silent precision loss.
-- **Dataframe tools need DuckDB**: DuckDB has no V8-isolate build; `CANVAS_PROVIDER_TYPE=duckdb` on Cloudflare Workers fails closed with a `ConfigurationError` at init time. The three `fedreserve_dataframe_*` tools are Node-only in practice, and the Claude Desktop bundle, whose DuckDB native bindings are stripped, pins `CANVAS_PROVIDER_TYPE=none`. `fedreserve_get_observations` degrades gracefully — it returns inline observation pages and continuation guidance when canvas is unavailable, with no `dataset` field in the output.
-- **Canvas is in-memory only**: Server restart drops all registered dataframes. Re-run `fedreserve_get_observations` to re-register after a restart. Disk persistence is a framework v2 concern.
+Fetch the series page alongside independent source and schedule lookups. Return organization names and available links in `release.sources`. Omit that list and set `release.sources_unavailable` if the lookup fails. `scheduled_dates` includes up to five dates from today UTC, including dates without data. Distinguish `scheduled_dates_unavailable` from a successful empty schedule, which gets a coverage notice. Release 101 points callers to the Board calendar for meeting dates.
 
----
+The cross-release calendar defaults to today UTC through seven days later, inclusive. `group_by: "date"` pages chronological `dates` upstream. `group_by: "release"` reads the complete window in 1,000-row pages, groups by ID, sorts by first date then name and ID, and pages the resulting `releases`. A reversed or overflowing window or a grouped window over 366 inclusive days raises `invalid_date_window`. Reject inconsistent grouped pages with `incomplete_calendar` to avoid partial schedules. In both modes `limit` defaults to 50 (max 1,000). `offset` and `totalCount` use the selected unit. Notices distinguish empty windows from out-of-range offsets and warn about dates beyond the current UTC year. Optional `last_updated` is release-wide. Data may reach FRED after the publisher's scheduled date, so consult the original source for time-sensitive releases.
 
-## Decisions Log
+### Release tables
 
-### Answered questions
+Open a `release_id` at the root, then pass a section or table `element_id`. Optional `observation_date` selects a period. FRED can echo the requested release ID even for a foreign element. Verify ownership on each row and reconcile nested and flat copies by ID. Traverse parents before children, sorting siblings by numeric line then ID. Keep published `period` labels and string values when supplied. Reject disconnected hierarchies. Verify empty or mismatched responses against the release endpoint. An empty valid root returns a notice, an unverifiable branch raises `table_not_found` and an unknown release raises `release_not_found`. Read leaf rows through their parent.
 
-- **ALFRED vintages via parameters instead of a separate tool?** → Yes. FRED's `/series/observations` serves ALFRED point-in-time and vintage-history data on the same endpoint and key via optional `realtime_start` and `realtime_end`, reusing `fedreserve_get_observations` batching, paging, formatting, and DataCanvas staging without duplicating the tool surface.
-- **DataCanvas for multi-series observations?** → Yes. Multi-series + long date ranges can easily exceed context budget. Each spill registers a fresh table; the tool returns pages inline when DuckDB/canvas is unavailable. Appending is not exposed because registration replaces rows rather than appending them.
-- **DataCanvas on by default?** → Yes. `@duckdb/node-api` is a direct dependency, so npm, Docker, and source installs carry the runtime. After loading `.env`, `src/index.ts` applies `duckdb` when the normalized setting is unset. The MCPB bundle pins `none` because its native bindings are stripped.
-- **Optional release mapping and native units?** → Release mapping is opt-in to avoid doubling metadata calls when the caller does not need a schedule. Native units accompany observations on a short, parallel attempt; a slow secondary endpoint cannot hold the primary result through retries.
-- **Newest preview with full-page counts?** → Latest observations answer common current-value questions while preserving the fetched dataset for SQL and pagination. The preview is a presentation slice, never a substitute for the fetched row count.
-- **Unit transformations: server-side or pass-through?** → Server-side via FRED's native `units` parameter. FRED supports `lin`, `chg`, `ch1`, `pch`, `pc1`, `pca`, `cch`, `cca`, `log` natively; delegating to the API avoids recomputing against potentially incomplete local data and is always correct relative to the full series history.
-- **Curated "common asks" lookup baked in?** → Rely on search. A hardcoded mapping adds maintenance burden, goes stale, and is redundant once `fedreserve_search_series` is working. The API's search is good enough for "unemployment rate" → `UNRATE`.
-- **`fedreserve_get_release`: separate "search release" and "get release" tools?** → Consolidated into one tool with either `release_id` or `release_search` required. The two paths have the same output contract; splitting adds surface without gain.
-- **Tag browsing as a tool?** → Excluded from v1. Tags are already surfaced as a filter dimension on `fedreserve_search_series`. A standalone tag-browser tool serves a niche workflow; defer unless requested.
-- **Data resources?** → Economic data remains query-driven through tools. The workflow guide is served as a skill resource so direct MCP clients can discover the same identifier and analysis guidance as plugin clients.
-- **Prompts?** → Skipped. The domain is data retrieval; no recurring analysis templates justify a prompt primitive in v1.
-- **Why expose `fedreserve_dataframe_*` tools at all?** → The core value of this server is time-series analysis. The moment an agent fetches two or more series, the natural follow-up is a JOIN, rolling window, or YoY delta — none of which fit in a single tool call without canvas SQL. Inline arrays for 10 series × 5 years of monthly data (~600 rows each) would exceed context budgets for most clients. Canvas spillover with SQL tools lets agents do the analysis without re-fetching. The three dataframe tools are the minimum surface needed to make that workflow usable.
-- **Why opt-in drop?** → TTL at `FRED_DATASET_TTL_SECONDS` (default 24h) is sufficient for normal workflows — re-fetching a time series is cheap and fast. `fedreserve_dataframe_drop` is destructive and irreversible within the TTL window; exposing it by default adds a footgun for no benefit in typical use. Operators who need explicit resource reclamation (long-running sessions, memory-constrained deployments) can opt in via the env var.
-- **Why expose `register_as` chaining on `fedreserve_dataframe_query`?** → Multi-step economic analysis — pivot → aggregate → window function — hits DuckDB row limits if each step emits full results inline. `register_as` lets each step persist to canvas and hand the new table name to the next step, without re-running earlier SQL. The alternative (a single mega-query) grows unreadable and is harder to debug. Chain depth is bounded by the per-tenant canvas cap and TTL.
+## Regional data
 
-### Options declined
+One `series_id` selects a Maps group. Read coverage, geography, units, seasonal adjustment and frequency from group metadata. Choose `date` for a snapshot, `start_date` for an inclusive range through latest, or neither for latest. Preserve actual period dates and disclose any snapshot date adjustment. A range estimate uses native cadence and latest region count. Reject estimated or observed totals above 100,000 with `range_too_large` and `suggested_start_date`.
 
-- **Separate `fedreserve_search_release` tool** → Folded into `fedreserve_get_release` via optional `release_search` param. Two tools would mirror the same output contract for no user-facing benefit.
-- **App tool for observation charts** → Declined. Heavy client dependency, most clients are tool-only, and chart rendering is better handled downstream by the agent or human in their own tooling.
-- **Standalone `fedreserve_get_vintage` tool** → Declined. Exposing optional `realtime_start` and `realtime_end` directly on `fedreserve_get_observations` covers point-in-time snapshots and revision history without duplicating observation batching, paging, and staging.
-- **Hardcoded series shortcut table** → Declined. Maintenance burden with no advantage over search; goes stale as FRED adds/retires series.
-- **`fedreserve_list_releases` as a standalone tool** → Declined. Release discovery via `fedreserve_get_release(release_search=...)` covers the use case. A flat list of all releases (~300 entries) would be noisy without good filtering, and the search path is more natural.
+A Maps 500 can mean unsupported coverage or an outage. Check the ID with FRED before returning `no_regional_data` for a known series. A malformed or confirmed missing ID raises `series_not_found`. A response without rows inside reported coverage raises `SerializationError`. Keep explicit `null` values as unranked rows at the end of their period. Stage `value` as nullable `DOUBLE` even when the entire period is missing. A confirmed empty response outside coverage gets a notice.
 
-### Post-design verification (API audit)
+Order rows newest first, then by descending numeric value and ascending region code, preserving leading zeros. Return `group`, `rows`, `totalCount`, `offset` and optional `next_offset`. Default to all rows through 500, otherwise 20. Clamp `limit` to 10,000 with a notice. If a nonempty page comes from a result larger than the page size, stage the **entire result**. Return `dataset.name`, `row_count` and `expires_at` on success. Disclose unavailable staging and past-end offsets.
 
-- **No batch endpoint for `/fred/series`** — confirmed by docs. `fedreserve_get_series` with N IDs must fire N parallel requests via `Promise.allSettled`. Design updated to reflect this; partial success pattern required.
-- **No release search endpoint** — confirmed. FRED exposes `/fred/releases` (returns all releases, limit 1000) and `/fred/release` (get by ID) but has no `/fred/releases/search`. The `release_search` path fetches all releases and filters client-side by name substring. Design updated; `fedreserve_get_release` description now reflects this accurately.
-- **`/fred/series/observations` is single-series** — confirmed. Multi-series in `fedreserve_get_observations` = N parallel upstream calls. Design updated with parallel-call mechanics note in Workflow Analysis.
-- **Units enum corrected** — FRED's actual unit codes: `lin`, `chg`, `ch1`, `pch`, `pc1`, `pca`, `cch`, `cca`, `log`. Tool surface previously said "pct change" (not a valid code); updated to enumerate all 9 codes explicitly. `pch` = Percent Change, `pc1` = Percent Change from Year Ago.
-- **`filter_variable` enum for search** — confirmed: only `frequency`, `units`, `seasonal_adjustment` are valid. The prior description's mention of "release ID" filtering was incorrect — that's a separate call path via `fedreserve_get_release`. Design updated.
-- **`aggregation_method` parameter** — exists on `/fred/series/observations` (`avg`, `sum`, `eop`); relevant when downsampling frequency. Added to `fedreserve_get_observations` inputs.
-- **Observations pagination** — FRED default/max limit is 100,000 observations per call (effectively all rows for most series). A canvas-free call requests 20 rows per series by default. An explicit limit controls each series’ page. Service section updated.
+## Board meetings and documents
+
+Credit the [Board of Governors of the Federal Reserve System](https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm) through `source` and `source_url`. Use the current calendar first, then the historical index and published year pages. Without arguments return the last two past meetings plus ongoing and future entries using New York dates. A `year` from 1936 through 9999 selects published entries, including partial years, conference calls, unscheduled meetings, notation votes and cancellations. Preserve tentative and projection flags, linked documents and minutes release dates or references where supplied.
+
+Pair `meeting_date` (any day of a meeting or `"latest"`) with `document` (`statement`, `implementation_note`, `minutes`). Latest searches for linked material by meeting. HTML statements and notes return Markdown. Minutes default to a heading outline, or pages up to 10,000 UTF-16 code units without headings. Choose one of `section`, `full: true` and `offset` using the previous `next_offset`. PDF-only material returns a URL and `text_available: false`.
+
+Conflicting choices or invalid page positions raise `invalid_selection`. Distinguish `meeting_not_found`, `document_not_found` and `section_not_found` from `board_layout` (`SerializationError`). Missing archive links establish only what the Board lists.
+
+## Dataframes
+
+The tenant's shared DataCanvas uses `@duckdb/node-api` in npm, Docker and source installs. The desktop bundle omits native bindings. DuckDB fails closed on Workers. Enabled dataframe tools report `canvas_unavailable` without a canvas. Tables are in memory and disappear on restart.
+
+- Stage each fetch under a fresh random `df_XXXXX_XXXXX` name. Record `source_tool`, `query_params`, creation and expiry timestamps, row count, truncation information and column schema in `ctx.state`. Remove untracked tables when provenance persistence fails. Replacing a canvas clears stale provenance. Describe and drop never create a canvas.
+- Sweep expired tables lazily. Describe lists active tables newest first or returns a single match. Describe and drop trim `name` and compare ASCII identifiers case-insensitively while retaining registered spelling. A miss yields `missing_name` on describe or `dropped: false` on drop. The opt-in drop tool removes the table and its metadata before expiry.
+- Run one SELECT, including CTEs, joins, aggregates and windows. The bridge denies system catalogs before framework SQL validation. Writes, DDL, external files, engine settings and `json_serialize_plan` are blocked. Use constant arguments for `range` and `generate_series`. As table sources, `histogram` and `histogram_values` accept static names such as `'My_Table'`, `'main.My_Table'` or qualified identifiers. Expressions and catalog-qualified strings are rejected.
+- `row_limit` (default 1,000, max 10,000) bounds unregistered results. `preview` (0–10,000) controls inline rows. A provider cap sets `truncated: true` and omits `totalCount`. A smaller preview alone retains the count. BIGINT results serialize as strings. SQL NULL remains distinct from empty strings and literal `null` text.
+- `register_as` stores a full derived table even for `preview: 0`. Use an unused identifier of up to 63 ASCII letters, digits and underscores beginning with a letter or underscore. Collisions raise `register_as_clash`. Read the materialized schema to preserve DuckDB types and nullability. Each derived table gets its own expiry independent of its sources.
+
+### Cross-series SQL example
+
+1. `fedreserve_get_observations(series_ids=["UNRATE","CPIAUCSL"], observation_start="2010-01-01")` → spills both series to canvas. Output includes `dataset.name`, such as `df_ABC12_DEF34`
+2. Describe the returned table, then call `fedreserve_dataframe_query` with `sql="SELECT date, MAX(CASE WHEN series_id='UNRATE' THEN TRY_CAST(NULLIF(value, '.') AS DOUBLE) END) AS unrate, MAX(CASE WHEN series_id='CPIAUCSL' THEN TRY_CAST(NULLIF(value, '.') AS DOUBLE) END) AS cpi FROM df_ABC12_DEF34 GROUP BY date"` and `register_as="df_PIVOT_00001"` to persist a numeric pivot with missing values preserved as NULL.
+3. Describe `df_PIVOT_00001`, then query `SELECT date, AVG(unrate) OVER (ORDER BY date ROWS BETWEEN 11 PRECEDING AND CURRENT ROW) AS rolling_12m_unrate FROM df_PIVOT_00001 ORDER BY date` for a rolling window. Verify monthly spacing before treating 12 rows as 12 months.
+4. Use `register_as` again to persist the enriched analysis as a fresh dataframe for follow-up calls without re-running the source query.

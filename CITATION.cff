@@ -1,7 +1,7 @@
 cff-version: 1.2.0
 message: "If you use this software, please cite it as below."
 title: federal-reserve-mcp-server
-abstract: "Model Context Protocol (MCP) server for the FRED API, providing search and retrieval of ~800K Federal Reserve economic time-series datasets."
+abstract: "Model Context Protocol server for FRED and ALFRED economic time series, release tables, regional data, and Federal Open Market Committee meetings and documents."
 type: software
 authors:
   - family-names: Hand

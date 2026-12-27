@@ -2,10 +2,12 @@
 
 **Server:** @cyanheads/federal-reserve-mcp-server
 **Version:** 0.5.1
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
-**Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.29`
+**Engines:** Bun ≥1.5.0, Node ≥24.0.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.6.0
 **Zod:** ^4.6.7
+**DuckDB:** `@duckdb/node-api` ^2.0.1-r.2
+**Board HTML:** `linkedom` ^0.18.15
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
 
@@ -32,28 +34,33 @@ Tailor suggestions to what's actually missing or stale — don't recite the full
 
 ## Domain
 
-This server wraps the [FRED API](https://fred.stlouisfed.org/docs/api/fred/) (Federal Reserve Bank of St. Louis). ~800K economic time-series covering output, prices, employment, money, rates, housing, trade, regional indicators, and international macro.
+Query FRED and ALFRED time series, release tables, regional data, and FOMC meetings, statements and minutes. STDIO or Streamable HTTP.
 
-**Tool surface:**
+The [Federal Reserve Bank of St. Louis](https://fred.stlouisfed.org/docs/api/fred/) supplies FRED, ALFRED and Maps. Credit FOMC material to the [Board of Governors of the Federal Reserve System](https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm). Keep publisher links and original names.
+
+**Tool surface**
 
 | Tool | Description |
 |:-----|:------------|
-| `fedreserve_search_series` | Full-text search across FRED series titles, units, frequency, and tags |
-| `fedreserve_get_series` | Fetch metadata for up to 50 processed IDs, with optional notes, tags, release mapping and explicit batch deferral |
-| `fedreserve_get_observations` | Fetch paged date+value observations (including optional ALFRED point-in-time vintages), transform/native-unit labels, and DataCanvas spillover |
-| `fedreserve_browse_categories` | Navigate the FRED category tree |
-| `fedreserve_get_release` | Inspect a release by ID or name search |
-| `fedreserve_list_release_dates` | Page the cross-release calendar within an inclusive date window |
-| `fedreserve_dataframe_describe` | List active DataCanvas dataframes with provenance, schema, and row count |
-| `fedreserve_dataframe_query` | Run a SELECT against registered DataCanvas dataframes via DuckDB SQL |
-| `fedreserve_dataframe_drop` | Drop a DataCanvas dataframe by name (opt-in via `FRED_DATAFRAME_DROP_ENABLED=true`) |
+| `fedreserve_search_series` | Match text or IDs with a paired filter and semicolon-separated tags |
+| `fedreserve_get_series` | Process 50 unique IDs, or 25 with release, tag or category lookups. Notes alone stay at 50 |
+| `fedreserve_get_observations` | Process 10 IDs with optional ALFRED windows, vintage labels, paging and SQL staging |
+| `fedreserve_browse_categories` | Navigate children and page directly attached series |
+| `fedreserve_get_release` | Match by ID or normalized name, page series and fetch publishers and schedule independently |
+| `fedreserve_list_release_dates` | Page by date or group a complete window of up to 366 inclusive days by release |
+| `fedreserve_get_release_table` | Browse release sections and deduplicated, parent-first table lines |
+| `fedreserve_get_regional_data` | Rank actual Maps periods and regions, optionally stage the complete result |
+| `fedreserve_get_fomc` | Read Board calendars, archives, statements, implementation notes and minutes |
+| `fedreserve_dataframe_describe` | List active tables with provenance, expiry, schema and row counts |
+| `fedreserve_dataframe_query` | Run one DuckDB SELECT with optional `register_as` |
+| `fedreserve_dataframe_drop` | Drop by name, disabled unless `FRED_DATAFRAME_DROP_ENABLED=true` |
 
-**Key API facts:**
-- Auth: `FRED_API_KEY` env var (free key from stlouisfed.org)
-- Rate limit: 120 req/min per key
-- No batch endpoints — parallel requests via `Promise.allSettled`
-- Observations are date+value pairs; values are strings (preserves trailing zeros)
-- Point-in-time and ALFRED vintage history supported via optional `realtime_start` / `realtime_end` on `/series/observations` (min date `1776-07-04`)
+**Service boundaries**
+
+- Startup requires `FRED_API_KEY`. All FRED and Maps attempts share one process pacer (40 per 5 seconds, 120 per minute, 10 concurrent). Honor `upstream_blocked` after a 403. Keep FRED credentials out of Board requests.
+- Count supplied IDs before deduplication. `FRED_CLAMP_LIMITS=false` lowers acceptance from 100 to 50 metadata or 10 observation IDs. Enriched metadata still defers after 25. Preserve `failed` and `deferred_ids` separately.
+- FRED observation values remain strings, including `"."`. Maps values are numbers or `null` when missing, and region codes are strings. Resolve metadata for the effective ALFRED interval and expose changing labels in `units_history`.
+- The [design](docs/design.md) covers paging, errors, notices, staging and timeouts. The [capability reference](README.md#capability-reference) lists caller-facing limits.
 
 **Input aliases.** FRED's own parameter names differ from two tool inputs here, so callers reaching for the upstream spelling are rewritten rather than rejected: `series_id` → `series_ids` on `fedreserve_get_series` and `fedreserve_get_observations`, `search_text` → `query` on `fedreserve_search_series`. Aliases are not advertised — `inputSchema` is identical with or without them. Declare one only where the upstream API or a sibling tool uses that exact spelling; case-style variants (`seriesIds`) are rewritten by the framework with nothing declared.
 
@@ -75,50 +82,16 @@ This server wraps the [FRED API](https://fred.stlouisfed.org/docs/api/fred/) (Fe
 
 ### Tool
 
+Use [release tables](src/mcp-server/tools/definitions/fedreserve-get-release-table.tool.ts) for a read-only tool with a shared deadline, typed service failures and navigation notices. [Series metadata](src/mcp-server/tools/definitions/fedreserve-get-series.tool.ts) shows how to build a schema from the startup policy and retain partial successes.
+
+Keep registration in [src/index.ts](src/index.ts). Static definitions are imported directly. Configuration-dependent tools join the same array in `setup()` before the framework builds its registry.
+
 ```ts
-import { tool, z } from '@cyanheads/mcp-ts-core';
-import { getFredApiService } from '@/services/fred/fred-service.js';
-
-export const fedreserveSearchSeriesToolDef = tool('fedreserve_search_series', {
-  description: 'Search FRED series by full-text query across titles, tags, and notes.',
-  annotations: { readOnlyHint: true, openWorldHint: true },
-
-  input: z.object({
-    query: z.string().describe('Search terms'),
-    search_type: z.enum(['full_text', 'series_id']).optional()
-      .describe('Search mode — full_text (default) or series_id'),
-    filter_variable: z.enum(['frequency', 'units', 'seasonal_adjustment']).optional()
-      .describe('Post-search filter dimension'),
-    filter_value: z.string().optional().describe('Value for filter_variable'),
-    tag_names: z.string().optional().describe('Semicolon-delimited list of tag names to filter by'),
-    limit: z.number().int().min(1).max(1000).default(20).describe('Page size (default 20)'),
-    offset: z.number().int().min(0).optional().describe('Pagination offset'),
-  }),
-
-  output: z.object({
-    count: z.number().describe('Total matching series count'),
-    series: z.array(z.object({
-      id: z.string().describe('FRED series ID (e.g., UNRATE)'),
-      title: z.string().describe('Series title'),
-      units: z.string().describe('Units of measurement'),
-      frequency: z.string().describe('Data frequency'),
-      last_updated: z.string().describe('ISO 8601 date of last update'),
-    })).describe('Matching series'),
-  }),
-
-  async handler(input, ctx) {
-    ctx.log.info('Executing fedreserve_search_series', { query: input.query });
-    const result = await getFredApiService().searchSeries(input, ctx);
-    return { count: result.count, series: result.seriess };
-  },
-
-  format: (result) => [{
-    type: 'text',
-    text: result.series.map(s =>
-      `**${s.id}**: ${s.title} (${s.units}, ${s.frequency}, updated ${s.last_updated})`
-    ).join('\n'),
-  }],
-});
+tools.push(
+  buildFedreserveGetSeriesTool(clampLimits),
+  buildFedreserveGetObservationsTool(clampLimits),
+  buildFedreserveDataframeDropTool(dataframeDrop),
+);
 ```
 
 ### Server config
@@ -164,12 +137,13 @@ For env booleans use `z.stringbool()`, never `z.coerce.boolean()` — `Boolean("
 await createApp({
   sessionMode: 'stateless',
   setup(core) { initFredApiService(); initCanvasBridge(core.canvas); },
+  teardown() { getFredApiService().dispose(); },
 });
 ```
 
 `sessionMode` declares the HTTP session posture in `src/` instead of leaving it to a deployment's `MCP_SESSION_MODE`, which still wins whenever it carries a meaningful value. This server is `stateless`: no tool calls `ctx.requestInput`, so nothing needs a session store, and `ctx.state` (tenant-scoped storage, where canvas provenance and TTL live) is unaffected by session mode. Add `require: 'stateful'` only if a tool later gates on `ctx.requestInput`.
 
-`teardown(core)` is the `setup()` counterpart — release any resource that outlives a request there. FRED request timers are cleared after their exchange, and the framework disposes the canvas registry, so this server needs no additional teardown.
+Dispose the FRED pacer in `teardown()` to cancel queued work. The framework disposes the canvas registry.
 
 ---
 
@@ -181,14 +155,11 @@ Handlers receive a unified `ctx` object. Key properties:
 |:---------|:------------|
 | `ctx.log` | Request-scoped logger — `.debug()`, `.info()`, `.notice()`, `.warning()`, `.error()`. Auto-correlates requestId, traceId, tenantId. Dual-sink: Pino **and** `notifications/message` to the client, so treat it as client-visible. |
 | `ctx.state` | Tenant-scoped KV — `.get(key)`, `.set(key, value, { ttl? })`, `.delete(key)`, `.getMany(keys)`, `.list(prefix, { cursor, limit })`. Accepts JSON-serializable values; reads return their JSON form (a `Date` becomes an ISO string). |
-| `ctx.requestInput` | Suspend and ask the caller for more input — the handler is re-entered with the answers via `ctx.inputs`. Always present. |
-| `ctx.inputs` | Client-supplied responses — `.accepted(key, schema)`, `.view(key)`, `.state()`, `.dropped` — limited to the client's declared capabilities. Consent gates redeem a stored `ctx.state` record bound to the operation, caller, and target; see `api-context`. |
-| `ctx.clientCapabilities` | What the client declared, or `undefined` when unavailable. Determines whether to ask for optional context, never whether to skip consent. |
+| `ctx.signal` | Propagate caller cancellation to queued attempts, fetches, page walks and SQL. |
 | `ctx.enrich` | Success-path agent context (empty-result notices, query echo, pagination totals) — `ctx.enrich(...)` or `.notice()` / `.total()` / `.echo()` / `.truncated()`. Reaches `structuredContent` and `content[]`; lands only when the definition declares an `enrichment` block (no-op otherwise). |
-| `ctx.content` | Non-text content blocks — `.image(data, mimeType)`, `.audio(data, mimeType)`, or `ctx.content(block)` for a raw block. Prepended to `content[]` after `format()`; never enters `structuredContent`. |
-| `ctx.signal` | `AbortSignal` for cancellation. |
+| `ctx.tenantId` | Tenant ID from JWT, or `default` for stdio or unauthenticated HTTP. |
 | `ctx.requestId` | Generated `XXXXX-XXXXX` token shared by the call's log records and error envelope (`data.requestId`); the client's JSON-RPC id is logged separately as `jsonRpcId`. |
-| `ctx.tenantId` | Tenant ID from JWT; `'default'` for stdio or HTTP with auth off. |
+
 
 ---
 
@@ -236,26 +207,37 @@ src/
   config/
     server-config.ts                    # FRED-specific env vars (Zod schema)
   services/
+    board/
+      board-page.ts                     # Board-only URLs, fetch and HTML parsing
+      fomc-calendar.ts                  # Current and historical meetings
+      fomc-document.ts                  # Linked materials and minutes sections
     fred/
-      fred-error.ts                     # FRED HTTP & domain error classification
-      fred-service.ts                   # FredApiService (init/accessor pattern)
+      fred-error.ts                     # HTTP and domain error classification
+      fred-service.ts                   # Paced FRED and Maps requests
+      regional-data.ts                  # Group metadata, range checks and ordering
+      release-table.ts                  # Ownership checks and hierarchy traversal
       types.ts                          # FRED domain types
     canvas-bridge/
-      canvas-bridge.ts                  # DataCanvas adapter (table naming, TTL, provenance)
+      canvas-bridge.ts                  # Tenant canvas, expiry, provenance and SQL
   mcp-server/
     tools/
-      optional-iso-date.ts                    # Shared optional YYYY-MM-DD calendar-date input schema
-      prepare-series-batch.ts                 # Series ID normalization and batch deferral
+      observation-metadata.ts           # Vintage labels and aggregation notices
+      optional-iso-date.ts              # Optional YYYY-MM-DD input
+      prepare-series-batch.ts           # ID normalization and deferral
+      series-batch-failure.ts           # Common all-failed error handling
       definitions/
-      fedreserve-search-series.tool.ts        # fedreserve_search_series
-      fedreserve-get-series.tool.ts           # fedreserve_get_series
-      fedreserve-get-observations.tool.ts     # fedreserve_get_observations
-      fedreserve-browse-categories.tool.ts    # fedreserve_browse_categories
-      fedreserve-get-release.tool.ts          # fedreserve_get_release
-      fedreserve-list-release-dates.tool.ts   # fedreserve_list_release_dates
-      fedreserve-dataframe-describe.tool.ts   # fedreserve_dataframe_describe
-      fedreserve-dataframe-query.tool.ts      # fedreserve_dataframe_query
-      fedreserve-dataframe-drop.tool.ts       # fedreserve_dataframe_drop (opt-in)
+        fedreserve-search-series.tool.ts
+        fedreserve-get-series.tool.ts
+        fedreserve-get-observations.tool.ts
+        fedreserve-browse-categories.tool.ts
+        fedreserve-get-release.tool.ts
+        fedreserve-list-release-dates.tool.ts
+        fedreserve-get-release-table.tool.ts
+        fedreserve-get-regional-data.tool.ts
+        fedreserve-get-fomc.tool.ts
+        fedreserve-dataframe-describe.tool.ts
+        fedreserve-dataframe-query.tool.ts
+        fedreserve-dataframe-drop.tool.ts
 ```
 
 ---
@@ -335,6 +317,8 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run format:unsafe` | Also apply Biome's unsafe autofixes — review the diff |
 | `bun run test` | Run tests (Vitest — use `bun run test`, not `bun test`) |
 | `bun run lint:mcp` | Validate MCP definitions against spec |
+| `bun run test:coverage` | Vitest with coverage |
+| `bun run start` | Run the compiled server using the configured transport |
 | `bun run start:stdio` | Production mode (stdio) |
 | `bun run start:http` | Production mode (HTTP) |
 | `bun run changelog:build` | Regenerate `CHANGELOG.md` from `changelog/*.md` |
@@ -342,8 +326,10 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run list-skills` | List available project skills (useful for sub-agents) |
 | `bun run audit:fix` | `bun audit fix` — upgrade vulnerable packages to the lowest safe version within existing ranges (`--dry-run` previews, `--latest` rewrites ranges). First response when `devcheck` flags a transitive advisory; then `bun update <name>`, then `bun dedupe` |
 | `bun run audit:refresh` | Delete `bun.lock` and reinstall. Last resort after `audit:fix`, `bun update <name>`, and `bun dedupe` — re-resolves every ranged dep (the framework pin included) and rewrites the lockfile as `lockfileVersion: 2` |
+| `bun run release:github` | Run the GitHub release script |
+| `bun run publish-mcp` | Publish to the MCP Registry |
 | `bun run bundle` | Build, pack, and clean a `.mcpb` for one-click Claude Desktop install |
-| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
+| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree, one `@opentelemetry/api` version for the framework and the OTel SDK (run by devcheck) |
 
 **CI is one file.** `.github/workflows/codeql.yml` is the only GitHub Actions workflow: CodeQL is GitHub-owned end to end, and the file runs only while the repo's CodeQL *default setup* is turned off. Verification — `devcheck`, tests, the release gates — runs locally; don't add a workflow that re-runs it.
 
@@ -353,7 +339,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 
 `bun run bundle` creates the Claude Desktop MCPB extension. `mcpb pack` reads root-anchored exclusions from `.mcpbignore`; root `skills/` ships. `scripts/clean-mcpb.ts` removes development dependencies, dependency-root agent docs, build-only files, node-gyp intermediates, platform-specific DuckDB bindings, and dependency test suites. Nested runtime modules such as the MCP SDK's `dist/ext/skills/` stay in the bundle.
 
-`src/index.ts` defaults `CANVAS_PROVIDER_TYPE` to `duckdb` after loading `.env`. The MCPB manifest pins `CANVAS_PROVIDER_TYPE=none` because the bundle omits native DuckDB bindings. Its dataframe tools report `canvas_unavailable` and `fedreserve_get_observations` returns inline pages. Keep the bundle's provider fixed because enabling DuckDB there fails on the first staging call.
+After loading `.env`, `src/index.ts` defaults `CANVAS_PROVIDER_TYPE` to `duckdb`. The MCPB manifest pins `none` because the bundle omits native bindings. Enabled dataframe tools report `canvas_unavailable`, and observation and regional tools return inline pages. Keep the bundle's provider fixed.
 
 **Adding an env var requires both files:** `server.json` (registry discovery, `environmentVariables[]`) and `manifest.json` (bundle install UX, `mcp_config.env` + `user_config`). `lint:packaging` (run by `devcheck`) verifies the env var names match, that every `user_config` option is wired into `mcp_config.env` as `"X": "${user_config.X}"` (the host substitutes nothing else — `"${X}"` reaches the server as that literal string), and that an optional string option carries `"default": ""`.
 
@@ -408,7 +394,7 @@ import { getFredApiService } from '@/services/fred/fred-service.js';
 ## Checklist
 
 - [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`; no `.transform()` in `output`, though one in `input` lists as its input type)
-- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When regex/length constraints matter, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
+- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). On read-only tools the framework treats rejected optional `""` values as unset by default. On tools that write, use the `blankAsUnset` helper from `add-tool` where an empty field should count as absent.
 - [ ] JSDoc `@fileoverview` + `@module` on every file
 - [ ] `ctx.log` for logging, `ctx.state` for storage
 - [ ] Handlers throw on failure; catches recover only from optional upstream failures, preserving caller cancellation and input errors
@@ -417,8 +403,10 @@ import { getFredApiService } from '@/services/fred/fred-service.js';
 - [ ] FRED wrapping: normalization and `format()` preserve uncertainty; do not fabricate facts from missing upstream data
 - [ ] FRED wrapping: tests include at least one sparse payload case with omitted upstream fields
 - [ ] FRED wrapping: observation values kept as strings (FRED returns them as strings to preserve trailing zeros — don't coerce to float)
-- [ ] Multi-series tools use `Promise.allSettled` with partial success reporting
-- [ ] `fedreserve_get_observations` DataCanvas spillover: multi-series or >500 rows spill to canvas; single short-range returns inline; degrades gracefully when canvas unavailable
+- [ ] Batch failures retain a shared validation or rate-limit code. Other entirely failed batches use `partial_failure`.
+- [ ] Nonempty multi-series pages and observation pages over 500 rows stage on DataCanvas. Show all rows through 500 and preview up to 20 above 500 when staged.
+- [ ] For Maps, stage the whole result when it exceeds the page size and a nonempty page was requested. Preserve inline paging without DataCanvas.
+- [ ] Distinguish unavailable sources, schedules and Board material from confirmed empty results. Keep Board attribution, source URLs and PDF-only links.
 - [ ] Imported directly in `src/index.ts`; configuration-dependent factories run in `setup()` before registration
 - [ ] Tests use `createMockContext()` from `@cyanheads/mcp-ts-core/testing`
 - [ ] `plugin.json` + `mcp.json` (Agent Plugins 1.0.0 — read by Codex, GitHub Copilot, VS Code, Kiro) populated — `plugin.json` `name` = the unscoped repo name (lowercase `a-z`, `0-9`, `-`, `.` only); `version`, `description`, `author`, `homepage`, `repository`, `license`, `keywords` from `package.json`; no other top-level field, `extensions` included. `mcp.json` holds one `"type": "stdio"` entry keyed by the unscoped name, `npx -y <full package name>`, and the same fixed `env` as `.codex-plugin/mcp.json`. Neither file carries a user-supplied variable (no `""`, no `${…}` besides `${PLUGIN_ROOT}`/`${PLUGIN_DATA}`): keys reach Codex through `.codex-plugin/mcp.json` `env_vars`, which works only while `.codex-plugin/plugin.json` keeps `"mcpServers": "./.codex-plugin/mcp.json"`
