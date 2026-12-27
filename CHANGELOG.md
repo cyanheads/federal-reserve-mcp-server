@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.6.0](changelog/0.6.x/0.6.0.md) — 2026-12-27 · ⚠️ Breaking
+
+Read FOMC decisions alongside the FRED release tables and regional data behind economic indicators.
+
 ## [0.5.1](changelog/0.5.x/0.5.1.md) — 2026-12-13
 
 Add ALFRED point-in-time vintages and staged continuation offsets to observations, return series observation ranges across discovery tools, and add opt-in usage reporting.

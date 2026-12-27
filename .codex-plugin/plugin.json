@@ -1,6 +1,6 @@
 {
   "name": "federal-reserve-mcp-server",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "Query FRED and ALFRED time series, release tables, regional data, and FOMC meetings, statements and minutes. STDIO or Streamable HTTP.",
   "author": {
     "name": "cyanheads",
